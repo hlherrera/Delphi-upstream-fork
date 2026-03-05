@@ -176,6 +176,10 @@ class Delphi2MConfig:
     self_terminate_except: None | list = field(default_factory=lambda: [1])
     n_integrate_grid: int = 20  # number of grid points for neural_tpp compensator
 
+    # Interval attention settings
+    interval_attention: bool = False
+    time_reassign_mode: str = "deterministic"  # "deterministic" or "sampling"
+
     def __post_init__(self):
         if "cluster" in self.loss:
             assert not self.mask_ties
@@ -339,6 +343,10 @@ class Delphi2M(nn.Module):
     def forward(
         self, idx, age, targets=None, targets_age=None, past_kvs=None, past_pad=None
     ):
+        """
+        Standard forward pass. Time reassignment happens externally
+        via prepare_batch before calling forward.
+        """
         tok_emb = self.transformer.wte(idx)
         age_emb = self.transformer.wae(age.unsqueeze(-1))
         x = self.transformer.token_drop(tok_emb) * (1 - self.config.token_dropout)
@@ -355,6 +363,11 @@ class Delphi2M(nn.Module):
             attn_mask = causal_attention_mask(pad=pad)
         else:
             attn_mask = causal_attention_mask(pad=pad, timestep=age)
+        
+        # Apply interval-aware attention if configured
+        dx_token = getattr(self.config, 'dx_token', None)
+        if self.config.interval_attention and dx_token is not None:
+            attn_mask = self.get_interval_aware_mask(idx, age, dx_token, attn_mask)
 
         att = []
         new_kvs = []
@@ -392,7 +405,6 @@ class Delphi2M(nn.Module):
             outputs["h"] = x
 
         if (targets is not None) and (targets_age is not None):
-
             ignored_tokens = [0]
             if self.config.ignore_tokens is not None:
                 ignored_tokens += self.config.ignore_tokens.copy()
@@ -416,7 +428,6 @@ class Delphi2M(nn.Module):
             loss = None
 
         return outputs, loss, misc
-
     @torch.no_grad()
     def sample_next(self, outputs: dict[str, torch.Tensor], idx: torch.Tensor):
         if self.config.loss in {"default", "homo_poisson"}:
@@ -444,6 +455,184 @@ class Delphi2M(nn.Module):
         else:
             raise NotImplementedError
         return idx_next, time_til_next
+    
+    def compute_interval_rates(
+        self, 
+        idx: torch.Tensor, 
+        age: torch.Tensor, 
+        dx_token: int,
+    ) -> torch.Tensor:
+        """
+        First forward pass: compute the model's rate estimates for each position.
+        These rates will be used to parameterize the truncated exponential
+        for time reassignment.
+        
+        Args:
+            idx: Token indices (B, L)
+            age: Token ages (B, L)
+            dx_token: Token marking database entry points
+            
+        Returns:
+            rates: (B, L) total rate at each position
+        """
+        with torch.no_grad():
+            tok_emb = self.transformer.wte(idx)
+            age_emb = self.transformer.wae(age.unsqueeze(-1))
+            x = tok_emb + age_emb
+            x = self.transformer.drop(x)
+
+            pad = idx > 0
+            if self.config.mask_no_event_attention:
+                pad = idx > 1
+
+            if self.config.attn_mask == "triangular":
+                attn_mask = causal_attention_mask(pad=pad)
+            else:
+                attn_mask = causal_attention_mask(pad=pad, timestep=age)
+
+            for block in self.transformer.h:
+                x, _, _ = block(x, attn_mask)
+            x = self.transformer.ln_f(x)
+
+            if hasattr(self, "lm_head"):
+                logits = self.lm_head(x)
+                # Total rate = sum of all event rates
+                rates = torch.exp(torch.logsumexp(logits, dim=-1))  # (B, L)
+            else:
+                raise NotImplementedError("compute_interval_rates requires lm_head")
+
+        return rates
+
+    def reassign_synthetic_times(
+        self, 
+        idx: torch.Tensor, 
+        age: torch.Tensor, 
+        dx_token: int,
+        rates: torch.Tensor,
+        mode: str = "deterministic",
+    ) -> torch.Tensor:
+        """
+        Reassign times for tokens between dx_tokens using truncated exponential
+        parameterized by the model's own rate estimates.
+        
+        Args:
+            idx: Token indices (B, L)
+            age: Token ages (B, L) 
+            dx_token: Token marking database entry points
+            rates: Model's rate estimates (B, L) from compute_interval_rates
+            mode: "sampling" or "deterministic"
+            
+        Returns:
+            Modified age tensor with reassigned synthetic times
+        """
+        B, L = idx.shape
+        age_new = age.clone()
+        
+        for b in range(B):
+            dx_positions = torch.where(idx[b] == dx_token)[0]
+            
+            if len(dx_positions) == 0:
+                continue
+                
+            if dx_positions[0] > 0:
+                dx_positions = torch.cat([
+                    torch.tensor([0], device=dx_positions.device), dx_positions
+                ])
+                
+            for i in range(len(dx_positions) - 1):
+                start_pos = dx_positions[i].item()
+                end_pos = dx_positions[i + 1].item()
+                
+                if end_pos - start_pos <= 1:
+                    continue
+                    
+                interval_start = start_pos + 1 if idx[b, start_pos] == dx_token else start_pos
+                interval_slice = slice(interval_start, end_pos)
+                n_synthetic = end_pos - interval_start
+                
+                if n_synthetic == 0:
+                    continue
+                    
+                t_start = age[b, start_pos].item()
+                t_end = age[b, end_pos].item()
+                R = t_end - t_start  # Right truncation point
+                
+                if R <= 0:
+                    continue
+                
+                # Use the model's rate at the start of the interval
+                rate = rates[b, start_pos].item()
+                rate = max(rate, 1e-6)  # Prevent division by zero
+                    
+                if mode == "sampling":
+                    u = torch.rand(n_synthetic, device=age.device)
+                    # Inverse CDF: -1/λ * ln(1 - u * (1 - exp(-λ * R)))
+                    samples = -(1/rate) * torch.log(
+                        1 - u * (1 - torch.exp(torch.tensor(-rate * R, device=age.device)))
+                    )
+                    new_times = t_start + torch.sort(samples)[0]
+                    age_new[b, interval_slice] = new_times
+                    
+                else:  # deterministic
+                    # E[X | X < R] = 1/λ - R/(exp(λR) - 1)
+                    exp_term = torch.exp(torch.tensor(rate * R, device=age.device))
+                    if exp_term.isinf() or (exp_term - 1).abs() < 1e-10:
+                        expected = 1/rate
+                    else:
+                        expected = (1/rate) - (R / (exp_term - 1))
+                    
+                    positions = torch.arange(
+                        1, n_synthetic + 1, device=age.device, dtype=age.dtype
+                    )
+                    scale = expected / n_synthetic
+                    new_times = t_start + positions * scale
+                    age_new[b, interval_slice] = new_times
+                    
+        return age_new
+
+    def get_interval_aware_mask(
+        self, 
+        idx: torch.Tensor, 
+        age: torch.Tensor,
+        dx_token: int,
+        base_mask: torch.Tensor
+    ) -> torch.Tensor:
+        """
+        Modify attention mask so tokens between consecutive dx_tokens
+        can attend to each other, leveraging existing causal structure.
+        """
+        B, n_heads, L, _ = base_mask.shape
+        mask_new = base_mask.clone()
+        
+        for b in range(B):
+            dx_positions = torch.where(idx[b] == dx_token)[0]
+            
+            if len(dx_positions) == 0:
+                continue
+                
+            if dx_positions[0] > 0:
+                dx_positions = torch.cat([
+                    torch.tensor([0], device=dx_positions.device), dx_positions
+                ])
+                
+            for i in range(len(dx_positions) - 1):
+                start_pos = dx_positions[i].item()
+                end_pos = dx_positions[i + 1].item()
+                
+                if end_pos - start_pos <= 1:
+                    continue
+                    
+                interval_start = start_pos + 1 if idx[b, start_pos] == dx_token else start_pos
+                
+                for j in range(interval_start, end_pos):
+                    for k in range(interval_start, end_pos):
+                        if base_mask[b, 0, j, k] > 0:
+                            mask_new[b, :, j, k] = 1
+                            
+                for j in range(interval_start, end_pos):
+                    mask_new[b, :, end_pos, j] = 1
+                    
+        return mask_new
 
 
 @torch.no_grad()

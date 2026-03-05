@@ -24,12 +24,23 @@ class TrainConfig(TrainBaseConfig):
     additional_dx_token: bool = True
     crop_mode: str = "left"
     model: Delphi2MConfig = field(
-        default_factory=lambda: Delphi2MConfig(block_size=None, loss="homo_poisson")
-    )
+            default_factory=lambda: Delphi2MConfig(
+                block_size=None, 
+                loss="homo_poisson",
+                interval_attention=False,
+                time_reassign_mode="deterministic",  # User chooses before training
+            )
+        )
 
     def __post_init__(self):
         if "cluster" in self.model.loss:
             assert not self.break_clusters
+            
+        if self.model.interval_attention:
+            assert self.break_clusters, \
+                "interval_attention requires break_clusters=True"
+            assert self.model.time_reassign_mode in ("deterministic", "sampling"), \
+                "time_reassign_mode must be 'deterministic' or 'sampling'"
 
         if self.additional_dx_token:
             self.model.vocab_size = 1271
