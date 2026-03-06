@@ -44,7 +44,12 @@ class TrainConfig(TrainBaseConfig):
 
         if self.additional_dx_token:
             self.model.vocab_size = 1271
-
+        
+        if self.model.interval_attention:
+            assert self.break_clusters, (
+                "interval_attention requires break_clusters=True so that "
+                "dissolved tokens exist between dx_tokens"
+            )
 
 def experiment(cfg: TrainConfig):
 
@@ -81,6 +86,11 @@ def experiment(cfg: TrainConfig):
         model = Delphi2M(cfg.model)
     else:
         raise NotImplementedError
+    
+    if train_ds.dx_token is not None:
+        model.config.dx_token           = train_ds.dx_token
+        model.config.interval_attention = True
+   
 
     cfg.log.wandb_project = cfg.ckpt_dir
     trainer = BaseTrainer(

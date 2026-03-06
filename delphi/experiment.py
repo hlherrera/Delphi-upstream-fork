@@ -206,92 +206,63 @@ class BaseTrainer:
             backend=self.backend,
         )
 
-
     def mini_step(
-        self, batch_data: Iterable, *args, **kwargs
-    ) -> dict[str, torch.Tensor]:
-
-        batch_data = move_batch_to_device(args=batch_data, device=self.device)
-        
-        # If interval attention is enabled, do two-pass:
-        # 1. Forward pass to get rates
-        # 2. Use rates to reassign times
-        # 3. Forward pass with reassigned times
-        dx_token = getattr(self.train_ds, 'dx_token', None)
-        model = self.model.module if hasattr(self.model, 'module') else self.model
-        
-        if model.config.interval_attention and dx_token is not None:
-            model.config.dx_token = dx_token
-            idx, age, targets, targets_age = batch_data
-            
-            # First pass: compute rates (no gradients needed)
-            rates = model.compute_interval_rates(idx, age, dx_token)
-            
-            # Reassign times using model's rates
-            age = model.reassign_synthetic_times(
-                idx, age, dx_token, rates,
-                mode=model.config.time_reassign_mode
-            )
-            
-            # Second pass: actual training forward with reassigned times
-            with self.ctx:
-                _, loss, _ = self.model(idx, age, targets, targets_age)
-        else:
-            with self.ctx:
-                _, loss, _ = self.model(*batch_data)
-
-        return loss
-
+            self, batch_data: Iterable, *args, **kwargs
+        ) -> dict[str, torch.Tensor]:
+            batch_data = move_batch_to_device(args=batch_data, device=self.device)
+            raw_model = self._get_raw_model()
+            if raw_model.config.interval_attention:
+                idx, age, targets, targets_age = batch_data
+                idx, age, targets, targets_age = raw_model.prepare_batch(
+                    idx, age, targets, targets_age
+                )
+                with self.ctx:
+                    _, loss, _ = self.model(idx, age, targets, targets_age)
+            else:
+                with self.ctx:
+                    _, loss, _ = self.model(*batch_data)
+            return loss
     @torch.no_grad()
     def estimate_loss(self, *args, **kwargs) -> tuple[dict, dict]:
-        self.model.eval()
-        eval_loss = {}
-        
-        model = self.model.module if hasattr(self.model, 'module') else self.model
-        dx_token = getattr(self.train_ds, 'dx_token', None)
-        
-        for split in ["train", "val"]:
-            eval_ds = self.train_ds if split == "train" else self.val_ds
-            estimate_iter = train_iter(
-                seed=self.cfg.seed,
-                total_size=len(eval_ds),
-                batch_size=self.cfg.batch_size,
-                world_size=self.world_size,
-                rank=self.rank,
-            )
-            split_loss = defaultdict(float)
-            
-            for _ in range(self.cfg.eval_iters):
-                batch_idx = next(estimate_iter)
-                batch_data = eval_ds.get_batch(batch_idx)
-                batch_data = move_batch_to_device(args=batch_data, device=self.device)
-                
-                if model.config.interval_attention and dx_token is not None:
-                    idx, age, targets, targets_age = batch_data
-                    
-                    # Same two-pass approach, same mode as training
-                    rates = model.compute_interval_rates(idx, age, dx_token)
-                    age = model.reassign_synthetic_times(
-                        idx, age, dx_token, rates,
-                        mode=model.config.time_reassign_mode
+            self.model.eval()
+            raw_model = self._get_raw_model()
+            eval_loss = {}
+            for split in ["train", "val"]:
+                eval_ds = self.train_ds if split == "train" else self.val_ds
+                estimate_iter = train_iter(
+                    seed=self.cfg.seed,
+                    total_size=len(eval_ds),
+                    batch_size=self.cfg.batch_size,
+                    world_size=self.world_size,
+                    rank=self.rank,
+                )
+                split_loss = defaultdict(float)
+                for _ in range(self.cfg.eval_iters):
+                    batch_idx = next(estimate_iter)
+                    batch_data = eval_ds.get_batch(batch_idx)
+                    batch_data = move_batch_to_device(
+                        args=batch_data, device=self.device
                     )
-                    
-                    with self.ctx:
-                        _, loss, _ = self.model(idx, age, targets, targets_age)
-                else:
-                    with self.ctx:
-                        _, loss, _ = self.model(*batch_data)
-
-                for key in loss.keys():
-                    split_loss[key] += loss[key].item()
-                    
-            split_loss = dict(split_loss)
-            for key in split_loss.keys():
-                split_loss[key] /= self.cfg.eval_iters
-            eval_loss[split] = split_loss
-
-        self.model.train()
-        return eval_loss["train"], eval_loss["val"]
+                    if raw_model.config.interval_attention:
+                        idx, age, targets, targets_age = batch_data
+                        # During eval, always use deterministic mode for
+                        # reproducible results regardless of training mode
+                        idx, age, targets, targets_age = raw_model.prepare_batch(
+                            idx, age, targets, targets_age, mode="deterministic"
+                        )
+                        with self.ctx:
+                            _, loss, _ = self.model(idx, age, targets, targets_age)
+                    else:
+                        with self.ctx:
+                            _, loss, _ = self.model(*batch_data)
+                    for key in loss.keys():
+                        split_loss[key] += loss[key].item()
+                split_loss = dict(split_loss)
+                for key in split_loss.keys():
+                    split_loss[key] /= self.cfg.eval_iters
+                eval_loss[split] = split_loss
+            self.model.train()
+            return eval_loss["train"], eval_loss["val"]
 
     def train(self):
 
