@@ -178,7 +178,6 @@ class Delphi2MConfig:
 
     # Interval attention settings
     interval_attention: bool = False
-    time_reassign_mode: str = "deterministic"  # "deterministic" or "sampling"
     dx_token: None | int = None
     """
     Token id of the dx_token sentinel inserted by dissolve_clusters.

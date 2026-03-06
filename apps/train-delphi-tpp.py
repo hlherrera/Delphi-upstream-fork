@@ -23,6 +23,7 @@ class TrainConfig(TrainBaseConfig):
     break_clusters: bool = False
     additional_dx_token: bool = True
     crop_mode: str = "left"
+    time_reassign_mode: str = "deterministic"
     model: Delphi2MConfig = field(
             default_factory=lambda: Delphi2MConfig(
                 block_size=None, 
@@ -90,6 +91,7 @@ def experiment(cfg: TrainConfig):
     if train_ds.dx_token is not None:
         model.config.dx_token           = train_ds.dx_token
         model.config.interval_attention = True
+        model.config.time_reassign_mode = cfg.time_reassign_mode
    
 
     cfg.log.wandb_project = cfg.ckpt_dir
