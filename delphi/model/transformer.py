@@ -552,7 +552,8 @@ class Delphi2M(nn.Module):
             "rate_src": rate_src,
             "interval_id": interval_id,
         }
-
+    
+    @torch.no_grad()
     def compute_interval_rates(
             self,
             idx: torch.Tensor,
