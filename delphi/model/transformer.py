@@ -599,6 +599,7 @@ class Delphi2M(nn.Module):
         idx: torch.Tensor,
         age: torch.Tensor,
         mode: str | None = None,
+        generator: torch.Generator | None = None,
     ) -> torch.Tensor:
         """
         Vectorized replacement of synthetic times using right-truncated
@@ -645,7 +646,12 @@ class Delphi2M(nn.Module):
         R_syn = torch.clamp(R_syn, min=1e-6)
         if mode == "sampling":
             # Inverse CDF: delta = -(1/λ) ln(1 - u(1 - exp(-λR)))
-            u = torch.rand_like(lam_syn)
+            u     = torch.rand(
+                lam_syn.shape,
+                dtype=lam_syn.dtype,
+                device=lam_syn.device,
+                generator=generator,
+            )
             cdf_R = -torch.expm1(-lam_syn * R_syn)  # = 1 - exp(-λR)
             inner = torch.clamp(1.0 - u * cdf_R, min=1e-12)
             delta = -(1.0 / lam_syn) * torch.log(inner)
@@ -684,6 +690,7 @@ class Delphi2M(nn.Module):
         targets: torch.Tensor | None = None,
         targets_age: torch.Tensor | None = None,
         mode: str | None = None,
+        generator: torch.Generator | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
         """
         Called before each training/eval forward pass.
@@ -696,7 +703,7 @@ class Delphi2M(nn.Module):
                 "interval_attention is enabled but dx_token is None. "
                 "Set config.dx_token from train_ds.dx_token before training."
             )
-        age = self.reassign_synthetic_times(idx, age, mode=mode)
+        age = self.reassign_synthetic_times(idx, age, mode=mode, generator=generator)
         sort_idx = torch.argsort(age, dim=1, stable=True)
         idx = torch.gather(idx, 1, sort_idx)
         age = torch.gather(age, 1, sort_idx)

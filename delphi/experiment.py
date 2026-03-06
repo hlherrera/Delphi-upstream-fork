@@ -206,6 +206,9 @@ class BaseTrainer:
             backend=self.backend,
         )
 
+        self.synthetic_rng = torch.Generator(device=self.device)
+        self.synthetic_rng.manual_seed(cfg.seed)
+
     def mini_step(
             self, batch_data: Iterable, *args, **kwargs
         ) -> dict[str, torch.Tensor]:
@@ -214,7 +217,8 @@ class BaseTrainer:
             if raw_model.config.interval_attention:
                 idx, age, targets, targets_age = batch_data
                 idx, age, targets, targets_age = raw_model.prepare_batch(
-                    idx, age, targets, targets_age
+                    idx, age, targets, targets_age,
+                    generator=self.synthetic_rng,
                 )
                 with self.ctx:
                     _, loss, _ = self.model(idx, age, targets, targets_age)
