@@ -177,7 +177,6 @@ class Delphi2MConfig:
     n_integrate_grid: int = 20  # number of grid points for neural_tpp compensator
 
     # Interval attention settings
-    interval_attention: bool = False
     dx_token: None | int = None
     """
     Token id of the dx_token sentinel inserted by dissolve_clusters.
@@ -188,11 +187,6 @@ class Delphi2MConfig:
     def __post_init__(self):
         if "cluster" in self.loss:
             assert not self.mask_ties
-        if self.interval_attention:
-            assert self.time_reassign_mode in (
-                "deterministic",
-                "sampling",
-            ), "time_reassign_mode must be 'deterministic' or 'sampling'"
 
 
 class Delphi2M(nn.Module):
@@ -611,11 +605,10 @@ class Delphi2M(nn.Module):
         Returns:
             age_new: (B, L) with reassigned synthetic times
         """
+
         if mode is None:
-            mode = self.config.time_reassign_mode
-        dx_token = self.config.dx_token
-        if mode is None:
-            mode = self.config.time_reassign_mode
+            mode = "deterministic"
+           
         dx_token = self.config.dx_token
         if dx_token is None:
             raise RuntimeError(
@@ -641,8 +634,8 @@ class Delphi2M(nn.Module):
         lam_syn = lam[is_syn]   # (N_syn,)
         R_syn = R[is_syn]       # (N_syn,)
         tl_syn = t_left[is_syn] # (N_syn,)
-        EPS_RATE = 1e-6
-        lam_syn = torch.clamp(lam_syn, min=EPS_RATE)
+        EPS = 1e-3
+        lam_syn = torch.clamp(lam_syn, min=EPS)
         R_syn = torch.clamp(R_syn, min=1e-6)
         if mode == "sampling":
             # Inverse CDF: delta = -(1/λ) ln(1 - u(1 - exp(-λR)))
@@ -655,7 +648,9 @@ class Delphi2M(nn.Module):
             cdf_R = -torch.expm1(-lam_syn * R_syn)  # = 1 - exp(-λR)
             inner = torch.clamp(1.0 - u * cdf_R, min=1e-12)
             delta = -(1.0 / lam_syn) * torch.log(inner)
-            delta = torch.clamp(delta, min=0.0, max=R_syn - 1e-6)
+            upper = (R_syn - EPS).clamp(min=EPS)
+            delta = torch.max(torch.min(delta, upper), torch.full_like(delta, EPS))
+
         else:  # deterministic
             # E[X | X<R] = 1/λ - R/(exp(λR) - 1)
             lam_R = lam_syn * R_syn
@@ -667,7 +662,9 @@ class Delphi2M(nn.Module):
             # For very small λR, use the Taylor approximation
             small_mask = lam_R < 1e-4
             expected = torch.where(small_mask, R_syn / 2.0, expected)
-            delta = torch.clamp(expected, min=0.0, max=R_syn - 1e-6)
+            upper = (R_syn - EPS).clamp(min=EPS)
+            delta = torch.max(torch.min(expected, upper), torch.full_like(expected, EPS))
+
         new_times = tl_syn + delta   # (N_syn,) — each token keeps its own time
 
         # Each synthetic token gets its own sampled/expected time scattered
@@ -687,31 +684,23 @@ class Delphi2M(nn.Module):
         self,
         idx: torch.Tensor,
         age: torch.Tensor,
-        targets: torch.Tensor | None = None,
-        targets_age: torch.Tensor | None = None,
         mode: str | None = None,
         generator: torch.Generator | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         """
         Called before each training/eval forward pass.
         Reassigns synthetic times and re-sorts by time.
         """
-        if not self.config.interval_attention:
-            return idx, age, targets, targets_age
+        
         if self.config.dx_token is None:
-            raise RuntimeError(
-                "interval_attention is enabled but dx_token is None. "
-                "Set config.dx_token from train_ds.dx_token before training."
-            )
+            return idx, age
+            
         age = self.reassign_synthetic_times(idx, age, mode=mode, generator=generator)
         sort_idx = torch.argsort(age, dim=1, stable=True)
         idx = torch.gather(idx, 1, sort_idx)
         age = torch.gather(age, 1, sort_idx)
-        if targets is not None:
-            targets = torch.gather(targets, 1, sort_idx)
-        if targets_age is not None:
-            targets_age = torch.gather(targets_age, 1, sort_idx)
-        return idx, age, targets, targets_age
+
+        return idx, age
 
 @torch.no_grad()
 def generate(

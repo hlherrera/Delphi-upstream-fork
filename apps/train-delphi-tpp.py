@@ -28,29 +28,19 @@ class TrainConfig(TrainBaseConfig):
             default_factory=lambda: Delphi2MConfig(
                 block_size=None, 
                 loss="homo_poisson",
-                interval_attention=False,
-                time_reassign_mode="deterministic",  # User chooses before training
             )
         )
 
     def __post_init__(self):
         if "cluster" in self.model.loss:
             assert not self.break_clusters
-            
-        if self.model.interval_attention:
-            assert self.break_clusters, \
-                "interval_attention requires break_clusters=True"
-            assert self.model.time_reassign_mode in ("deterministic", "sampling"), \
-                "time_reassign_mode must be 'deterministic' or 'sampling'"
 
         if self.additional_dx_token:
             self.model.vocab_size = 1271
+            self.model.dx_token   = 1270   # ← same place, same reasoning
+        elif self.break_clusters:
+            self.model.dx_token   = 1      # falls back to NO_EVENT_TOKEN
         
-        if self.model.interval_attention:
-            assert self.break_clusters, (
-                "interval_attention requires break_clusters=True so that "
-                "dissolved tokens exist between dx_tokens"
-            )
 
 def experiment(cfg: TrainConfig):
 
@@ -88,11 +78,6 @@ def experiment(cfg: TrainConfig):
     else:
         raise NotImplementedError
     
-    if train_ds.dx_token is not None:
-        model.config.dx_token           = train_ds.dx_token
-        model.config.interval_attention = True
-        model.config.time_reassign_mode = cfg.time_reassign_mode
-   
 
     cfg.log.wandb_project = cfg.ckpt_dir
     trainer = BaseTrainer(
