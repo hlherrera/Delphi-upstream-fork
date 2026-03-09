@@ -8,10 +8,9 @@ into the Delphi training pipeline as continuous biomarkers and/or
 categorical expansion-pack tokens.
 
 Categorical tokens use locally-constructed tokenizer dicts passed directly
-to build_expansion_pack(), following the same pattern as the CHIP and
-operations expansion pack scripts. Token IDs are allocated per-score
-starting from the current global max, but no global mutable registry is
-maintained at import time.
+to build_expansion_pack(), following the same pattern as the operations
+expansion pack scripts. Token IDs are allocated per-score starting from
+the current global max.
 
 Runs on DNAnexus RAP (PySpark) or locally (Pandas), mirroring the
 branching pattern in utils.py.
@@ -60,9 +59,6 @@ ALL_VISITS = ["init_assess", "1st_repeat_assess", "img", "1st_repeat_img"]
 
 # ---------------------------------------------------------------------------
 # Read existing tokenizer to determine the next free ID.
-# This is read once at module load to establish the starting offset.
-# No global mutable token registry is maintained — each score builds its
-# own local tokenizer dict at processing time.
 # ---------------------------------------------------------------------------
 TOKENIZER_PATH = Path("dictionary/tokenizer.yaml")
 with open(TOKENIZER_PATH, "r") as _f:
@@ -86,7 +82,7 @@ class ScoreDefinition:
     required_fids : dict[str, str]
         UKB field-ID (str) -> human-readable feature name.
     required_covariates : list[str]
-        Extra columns needed: "age", "sex", "icd_flags", etc.
+        Extra columns needed: "age", "sex", etc.
     formula_fn : Callable[[pd.DataFrame], pd.DataFrame]
         Accepts a long DataFrame indexed by (pid, visit). Must produce:
           - one column per entry in ``features`` for continuous output
@@ -94,8 +90,7 @@ class ScoreDefinition:
     output_type : str
         One of "continuous", "categorical", "both".
     bin_labels : list[str]
-        Ordered list of categorical bin token names. Order determines
-        local token ID assignment. Empty list for continuous-only scores.
+        Ordered list of categorical bin token names. Empty for continuous-only.
     visits : list[str]
         Assessment visits to include.
     features : list[str] | None
@@ -134,16 +129,7 @@ def build_score_tokenizer(
     bin_labels: list[str],
     offset: int,
 ) -> dict[str, int]:
-    """
-    Build a local tokenizer dict for one score's categorical bins.
-
-    Args:
-        bin_labels: ordered list of token names for this score.
-        offset: starting token ID (exclusive of existing vocabulary).
-
-    Returns:
-        dict mapping token name -> globally unique token ID.
-    """
+    """Build a local tokenizer dict for one score's categorical bins."""
     return {label: offset + i for i, label in enumerate(bin_labels)}
 
 
@@ -182,11 +168,11 @@ def _compute_hba1c_bins(df: pd.DataFrame) -> pd.DataFrame:
 #   30530 - sodium (mmol/L) — used in MELD-Na correction (UNOS 2016)
 #
 # WARNING: INR not available in UKB biochemistry. We set INR=1 (ln(INR)=0)
-# and apply MELD-Na sodium correction. This underestimates MELD for subjects
-# with coagulopathy but is acceptable for the largely healthy UKB cohort.
+# and apply MELD-Na sodium correction.
 # ---------------------------------------------------------------------------
 def _compute_meld(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
+    INR_ASSUMED = 1.0  # INR unavailable in UKB; assume normal
     print("  WARNING: MELD computed with INR=1 approximation "
           "(INR unavailable in UKB)")
     bili_mgdl = np.maximum(df["30840"] / 17.1, 1.0)
@@ -196,7 +182,7 @@ def _compute_meld(df: pd.DataFrame) -> pd.DataFrame:
     meld_base = 10.0 * (
         0.957 * np.log(creat_mgdl)
         + 0.378 * np.log(bili_mgdl)
-        + 1.120 * np.log(1.0)
+        + 1.120 * np.log(INR_ASSUMED)
         + 0.643
     )
     meld_base = meld_base.clip(lower=6.0, upper=40.0)
@@ -226,7 +212,8 @@ def _compute_meld(df: pd.DataFrame) -> pd.DataFrame:
 def _compute_fib4(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
     age_years = df["age_covariate"]
-    fib4 = (age_years * df["30650"]) / (df["30080"] * np.sqrt(df["30620"]))
+    alt = df["30620"].clip(lower=1e-6)  # avoid sqrt(0) / div-by-zero
+    fib4 = (age_years * df["30650"]) / (df["30080"] * np.sqrt(alt))
     df["fib4"] = fib4
     df["bin"] = pd.cut(
         fib4,
@@ -242,10 +229,6 @@ def _compute_fib4(df: pd.DataFrame) -> pd.DataFrame:
 # Sum of 9 items (0-3 each). UKB online mental health fields 20514-20522.
 # Field 20400 = questionnaire completion date.
 # Thresholds: 0-4 minimal, 5-9 mild, 10-14 moderate, 15-19 mod-severe, 20-27 severe
-#
-# Uses a custom_loader because the mental health questionnaire was collected
-# outside the assessment centre schedule — its data has a different instance
-# structure and requires its own completion date for the time axis.
 # ---------------------------------------------------------------------------
 PHQ9_ITEM_FIDS = [str(fid) for fid in range(20514, 20523)]
 PHQ9_DATE_FID = "20400"
@@ -271,6 +254,12 @@ def _load_phq9_data(preload: pd.DataFrame | None = None) -> pd.DataFrame:
     completion_date.name = "completion_date"
 
     mob = month_of_birth()
+    # Normalize month_of_birth to a named Series regardless of return type
+    if isinstance(mob, pd.DataFrame):
+        mob = mob.iloc[:, 0]
+    mob_name = mob.name if mob.name is not None else "month_of_birth"
+    mob = mob.rename(mob_name)
+
     yob_df = load_fid("34", preload=preload)
     yob = yob_df.iloc[:, 0]
     yob.name = "year_of_birth"
@@ -280,16 +269,10 @@ def _load_phq9_data(preload: pd.DataFrame | None = None) -> pd.DataFrame:
     )
     merged["completion_date"] = pd.to_datetime(merged["completion_date"])
 
-    mob_col = mob.name if hasattr(mob, "name") and mob.name in merged.columns else (
-        [c for c in merged.columns
-         if c not in PHQ9_ITEM_FIDS
-         and c not in ["completion_date", "year_of_birth"]][0]
-    )
-
     merged["dob"] = pd.to_datetime(
         merged["year_of_birth"].astype(int).astype(str)
         + "-"
-        + merged[mob_col].astype(int).astype(str).str.zfill(2)
+        + merged[mob_name].astype(int).astype(str).str.zfill(2)
         + "-01"
     )
     merged["age_years"] = (
@@ -339,23 +322,28 @@ def _compute_townsend(df: pd.DataFrame) -> pd.DataFrame:
 
 # ---------- eGFR (CKD-EPI 2021) -------------------------------------------
 # Reference: Inker LA, et al. N Engl J Med 2021;385:1737-1749
+# eGFR = 142 * min(Scr/kappa, 1)^alpha * max(Scr/kappa, 1)^-1.200
+#         * 0.9938^Age * (1.012 if female)
 # UKB: 30700 creatinine (umol/L -> mg/dL: /88.4), 31 sex. Age in years.
 # CKD thresholds (KDIGO 2012): >=90 normal, 60-89 mild, 30-59 moderate, <30 severe
 # ---------------------------------------------------------------------------
 def _compute_egfr(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
-    scr = df["30700"] / 88.4
+    scr = df["30700"] / 88.4  # umol/L -> mg/dL
     age_years = df["age_covariate"]
-    is_female = df["sex_covariate"] == 0
+    is_female = df["sex_covariate"] == 0  # UKB: 0=female, 1=male
 
     kappa = np.where(is_female, 0.7, 0.9)
     alpha = np.where(is_female, -0.241, -0.302)
+    female_factor = np.where(is_female, 1.012, 1.0)
     scr_ratio = scr / kappa
 
-    egfr = np.where(
-        scr_ratio <= 1.0,
-        142.0 * np.power(scr_ratio, alpha) * np.power(0.9938, age_years),
-        142.0 * np.power(scr_ratio, -1.200) * np.power(0.9938, age_years),
+    egfr = (
+        142.0
+        * np.where(scr_ratio <= 1.0, np.power(scr_ratio, alpha), 1.0)
+        * np.where(scr_ratio > 1.0, np.power(scr_ratio, -1.200), 1.0)
+        * np.power(0.9938, age_years)
+        * female_factor
     )
     df["egfr"] = egfr
     df["bin"] = pd.cut(
@@ -373,7 +361,8 @@ def _compute_egfr(df: pd.DataFrame) -> pd.DataFrame:
 # ---------------------------------------------------------------------------
 def _compute_ast_alt_ratio(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
-    ratio = df["30650"] / df["30620"]
+    alt = df["30620"].clip(lower=1e-6)  # avoid div-by-zero
+    ratio = df["30650"] / alt
     df["ast_alt_ratio"] = ratio
     df["bin"] = pd.cut(
         ratio,
@@ -411,7 +400,8 @@ def _compute_tyg(df: pd.DataFrame) -> pd.DataFrame:
     df = df.copy()
     tg_mgdl = df["30870"] * 88.57
     glu_mgdl = df["30740"] * 18.02
-    tyg = np.log(tg_mgdl * glu_mgdl / 2.0)
+    product = (tg_mgdl * glu_mgdl / 2.0).clip(lower=1e-6)  # avoid log(0)
+    tyg = np.log(product)
     df["tyg"] = tyg
     df["bin"] = pd.cut(
         tyg,
@@ -425,21 +415,13 @@ def _compute_tyg(df: pd.DataFrame) -> pd.DataFrame:
 # ---------- CHA2DS2-VASc --------------------------------------------------
 # Reference: Lip GYH, et al. Chest 2010;137:263-272
 #
-# Instead of a single snapshot at assessment, we recompute the score at
-# every timepoint a new ICD flag is set. This gives the model a temporal
-# trajectory of accumulating risk rather than a single collapsed value.
-#
-# Example for a female participant (sex contributes +1 throughout):
-#   Age 45: hypertension recorded -> score 2 -> chadsvasc_high
-#   Age 58: diabetes recorded     -> score 4 -> chadsvasc_high
-#   Age 67: stroke recorded       -> score 6 -> chadsvasc_high
+# Recomputed at every timepoint a new ICD flag is set, giving the model a
+# temporal trajectory of accumulating risk.
 #
 # Hypertension is detected from three sources (see _resolve_hypertension_date):
 #   1. ICD I10 first-occurrence date (p131286)
 #   2. Self-reported antihypertensive medication at assessment (field 6177)
 #   3. Elevated SBP > 140 mmHg at assessment (field 4080)
-# The earliest evidence date across all three is used, capturing treated-
-# but-never-formally-coded participants that the ICD field alone misses.
 #
 # Score components: CHF+1, HTN+1, Age>=75+2, DM+1, Stroke+2, Vascular+1,
 #                   Age65-74+1, Female+1.
@@ -454,8 +436,6 @@ ICD_FLAG_FIELDS = {
     "has_vascular": "p131306",
 }
 
-# Relative weights for each flag in the CHA2DS2-VASc formula.
-# Stroke is double-weighted per the original Lip et al. definition.
 ICD_FLAG_WEIGHTS = {
     "has_chf": 1.0,
     "has_hypertension": 1.0,
@@ -464,47 +444,42 @@ ICD_FLAG_WEIGHTS = {
     "has_vascular": 1.0,
 }
 
-# Hypertension supplementary evidence fields.
-HTN_SBP_FIELD = "4080"            # Systolic blood pressure, automated reading
-HTN_SBP_THRESHOLD = 140.0         # mmHg — standard hypertension threshold
-HTN_SELF_REPORT_FIELD = "6177"    # Self-reported medication (categorical)
-# UKB field 6177 coding 4: codes indicating antihypertensive use.
-HTN_MEDICATION_CODES = {
-    1, 2, 3,   # 1=blood pressure medication, 2=water/fluid tablets,
-               # 3=beta blockers (included as hypertension proxy per ESC guidelines)
-}
+HTN_SBP_FIELD = "4080"
+HTN_SBP_THRESHOLD = 140.0
+HTN_SELF_REPORT_FIELD = "6177"
+HTN_MEDICATION_CODES = {1, 2, 3}
+
+_PSEUDO_EPOCH = pd.Timestamp("1970-01-01")
+
+
+def _earliest_date(*series_list: pd.Series) -> pd.Series:
+    """Element-wise earliest non-NaT date across multiple Series."""
+    result = series_list[0].copy()
+    for s in series_list[1:]:
+        # Where result is NaT, take s; where both valid, take the earlier
+        result = result.where(
+            result.notna() & (result <= s.fillna(pd.Timestamp.max)),
+            s,
+        )
+    return result
 
 
 def _resolve_hypertension_date(
     icd_dates: pd.DataFrame,
-    assessment_age: pd.Series,
+    assessment_age_series: pd.Series,
     preload: pd.DataFrame | None = None,
 ) -> pd.Series:
     """
     Return the earliest date at which hypertension evidence exists per pid.
 
-    Three evidence sources, each producing at most one pseudo-date per
-    participant (1970-01-01 + age_in_days):
-
-    1. ICD I10 first-occurrence date (p131286).
-    2. Antihypertensive self-report (field 6177): if any HTN_MEDICATION_CODES
-       is ticked at a visit, we use that visit's assessment age as the date.
-       Captures treated-and-normal participants with no I10 code.
-    3. Elevated SBP > HTN_SBP_THRESHOLD at assessment (field 4080).
-       Does NOT trigger for treated-and-normal readings — that case is
-       handled by source 2.
-
-    Returns a Series indexed by pid of pseudo-dates, or NaT where no
-    source has evidence. _load_chadsvasc_data recovers age_years from
-    pseudo-dates via (pseudo_date - 1970-01-01).days / DAYS_PER_YEAR.
+    Three evidence sources; returns pseudo-dates or real calendar dates
+    (caller must handle conversion).
     """
-    # --- Source 1: ICD I10 date ---------------------------------------------
+    # --- Source 1: ICD I10 date ---
     icd_htn = pd.to_datetime(icd_dates["has_hypertension"], errors="coerce")
 
-    # --- Source 2: Self-reported antihypertensive medication ----------------
-    rx_date: pd.Series = pd.Series(
-        pd.NaT, index=icd_dates.index, dtype="datetime64[ns]"
-    )
+    # --- Source 2: Self-reported antihypertensive medication ---
+    rx_date = pd.Series(pd.NaT, index=icd_dates.index, dtype="datetime64[ns]")
     try:
         med_df = load_fid(HTN_SELF_REPORT_FIELD, preload=preload)
         for instance in [0, 1]:
@@ -516,28 +491,24 @@ def _resolve_hypertension_date(
                 continue
             has_rx = med_df[instance_cols].isin(HTN_MEDICATION_CODES).any(axis=1)
             visit_label = "init_assess" if instance == 0 else "1st_repeat_assess"
-            visit_age = (
-                assessment_age.xs(visit_label, level="visit", drop_level=True)
-                if visit_label in assessment_age.index.get_level_values("visit")
-                else pd.Series(dtype=float)
+            if visit_label not in assessment_age_series.index.get_level_values("visit").unique():
+                continue
+            visit_age = assessment_age_series.xs(
+                visit_label, level="visit", drop_level=True
             )
             pseudo_dates = pd.to_datetime(
                 (visit_age * DAYS_PER_YEAR).reindex(has_rx.index),
                 unit="D", origin="1970-01-01", errors="coerce",
             )
-            triggered = has_rx & has_rx.index.isin(pseudo_dates.dropna().index)
+            triggered = has_rx & pseudo_dates.notna()
             new_dates = pseudo_dates[triggered]
-            rx_date = rx_date.combine(
-                new_dates, lambda a, b: min(a, b) if pd.notna(b) else a
-            )
+            rx_date = _earliest_date(rx_date, new_dates.reindex(rx_date.index))
     except Exception as e:
         print(f"  WARNING: could not load medication field "
               f"{HTN_SELF_REPORT_FIELD} ({e}); skipping")
 
-    # --- Source 3: Elevated SBP at assessment --------------------------------
-    sbp_date: pd.Series = pd.Series(
-        pd.NaT, index=icd_dates.index, dtype="datetime64[ns]"
-    )
+    # --- Source 3: Elevated SBP at assessment ---
+    sbp_date = pd.Series(pd.NaT, index=icd_dates.index, dtype="datetime64[ns]")
     try:
         sbp_df = load_fid(HTN_SBP_FIELD, preload=preload)
         for instance in [0, 1]:
@@ -550,31 +521,24 @@ def _resolve_hypertension_date(
             sbp_vals = sbp_df[instance_cols].mean(axis=1)
             elevated = sbp_vals > HTN_SBP_THRESHOLD
             visit_label = "init_assess" if instance == 0 else "1st_repeat_assess"
-            visit_age = (
-                assessment_age.xs(visit_label, level="visit", drop_level=True)
-                if visit_label in assessment_age.index.get_level_values("visit")
-                else pd.Series(dtype=float)
+            if visit_label not in assessment_age_series.index.get_level_values("visit").unique():
+                continue
+            visit_age = assessment_age_series.xs(
+                visit_label, level="visit", drop_level=True
             )
             pseudo_dates = pd.to_datetime(
                 (visit_age * DAYS_PER_YEAR).reindex(elevated.index),
                 unit="D", origin="1970-01-01", errors="coerce",
             )
-            triggered = elevated & elevated.index.isin(pseudo_dates.dropna().index)
+            triggered = elevated & pseudo_dates.notna()
             new_dates = pseudo_dates[triggered]
-            sbp_date = sbp_date.combine(
-                new_dates, lambda a, b: min(a, b) if pd.notna(b) else a
-            )
+            sbp_date = _earliest_date(sbp_date, new_dates.reindex(sbp_date.index))
     except Exception as e:
         print(f"  WARNING: could not load SBP field "
               f"{HTN_SBP_FIELD} ({e}); skipping")
 
-    # --- Merge: earliest date across all three sources ----------------------
-    result = pd.Series(pd.NaT, index=icd_dates.index, dtype="datetime64[ns]")
-    for src_series in [icd_htn, rx_date, sbp_date]:
-        valid = src_series.dropna()
-        result = result.combine(
-            valid, lambda a, b: min(a, b) if pd.notna(b) else a
-        )
+    # --- Merge: earliest across all three sources ---
+    result = _earliest_date(icd_htn, rx_date, sbp_date)
 
     n_icd = icd_htn.notna().sum()
     n_rx = rx_date.notna().sum()
@@ -588,28 +552,19 @@ def _resolve_hypertension_date(
 
 def _load_chadsvasc_data(preload: pd.DataFrame | None = None) -> pd.DataFrame:
     """
-    Custom loader for CHA2DS2-VASc.
+    Custom loader for CHA2DS2-VASc — vectorized implementation.
 
     Builds a long DataFrame with one row per (participant, flag-event),
-    indexed by (pid, event_label). Each row carries:
-      - _chadsvasc_age_years : age in years at which this flag was set
-      - sex_covariate        : 0=female, 1=male (constant per participant)
-      - has_chf, has_hypertension, has_diabetes, has_stroke, has_vascular :
-            1 if that condition has been recorded by this event's date,
-            else 0 — cumulative state, not point-in-time.
-
-    Hypertension date comes from _resolve_hypertension_date (three sources).
-    All other flags use the ICD first-occurrence date directly.
-
-    Participants with no flag events at all are excluded.
+    indexed by (pid, visit). Each row carries:
+      - _chadsvasc_age_years : age in years when this flag was set
+      - sex_covariate        : 0=female, 1=male
+      - has_chf .. has_vascular : cumulative binary flags at this event
     """
     icd_dates = _load_icd_dates(preload=preload)
     sex = _load_sex(preload=preload)
-    assess_age = _long_assessment_age()  # (pid, visit) -> age in years
+    assess_age = _long_assessment_age()
 
-    # DOB needed to convert real ICD calendar dates to age_years.
-    # Not needed for hypertension, which returns pseudo-dates already in
-    # age space (1970-01-01 + age_days).
+    # DOB for converting ICD calendar dates to age
     yob_df = load_fid("34", preload=preload)
     yob = yob_df.iloc[:, 0].rename("year_of_birth")
     mob = month_of_birth()
@@ -625,74 +580,73 @@ def _load_chadsvasc_data(preload: pd.DataFrame | None = None) -> pd.DataFrame:
     )
     dob = dob_df["dob"]
 
-    # Resolve hypertension date across three evidence sources.
+    # Resolve hypertension with multi-source evidence
     htn_dates = _resolve_hypertension_date(icd_dates, assess_age, preload=preload)
 
     ukb_pids = set(all_ukb_participants().tolist())
-    icd_dates = icd_dates.loc[icd_dates.index.isin(ukb_pids)]
+    valid_mask = icd_dates.index.isin(ukb_pids) & icd_dates.index.isin(sex.index)
+    icd_dates = icd_dates.loc[valid_mask]
 
     flag_cols = list(ICD_FLAG_WEIGHTS.keys())
-    _PSEUDO_EPOCH = pd.Timestamp("1970-01-01")
-    rows = []
 
-    for pid, flag_row in icd_dates.iterrows():
+    # Build a date DataFrame where has_hypertension uses the multi-source date
+    event_dates = icd_dates.copy()
+    event_dates["has_hypertension"] = htn_dates.reindex(event_dates.index)
+
+    # Convert all dates to age_years
+    pid_dob = dob.reindex(event_dates.index)
+    age_frames = {}
+    for flag in flag_cols:
+        raw_date = pd.to_datetime(event_dates[flag], errors="coerce")
+        if flag == "has_hypertension":
+            # Hypertension dates are pseudo-dates (epoch + age_days)
+            age_days = (raw_date - _PSEUDO_EPOCH).dt.days
+            age_frames[flag] = age_days / DAYS_PER_YEAR
+        else:
+            age_days = (raw_date - pid_dob).dt.days
+            age_frames[flag] = age_days / DAYS_PER_YEAR
+    age_df = pd.DataFrame(age_frames, index=event_dates.index)
+
+    # Melt to long format: one row per (pid, flag) where the flag is present
+    age_long = age_df.reset_index().melt(
+        id_vars=["pid"], var_name="flag", value_name="_chadsvasc_age_years"
+    )
+    age_long = age_long.dropna(subset=["_chadsvasc_age_years"])
+    age_long = age_long[age_long["_chadsvasc_age_years"] >= 0]
+    age_long = age_long.sort_values(["pid", "_chadsvasc_age_years"])
+
+    if len(age_long) == 0:
+        print("  WARNING: _load_chadsvasc_data produced no rows")
+        return pd.DataFrame()
+
+    # For each (pid, event), build cumulative flag state:
+    # A flag is "set" if any event for that pid at or before this age has that flag.
+    # We do this by: for each pid, sort events by age, then for each row,
+    # set all flags whose event age <= current row's age.
+    rows = []
+    for pid, group in age_long.groupby("pid"):
         pid_sex = sex.get(pid, np.nan)
         if pd.isna(pid_sex):
             continue
-
-        # Build (flag_name, event_date) list.
-        # has_hypertension: use the resolved multi-source pseudo-date.
-        # All other flags: use the raw ICD first-occurrence calendar date.
-        events: list[tuple[str, pd.Timestamp]] = []
-        for flag in flag_cols:
-            if flag == "has_hypertension":
-                htn_date = htn_dates.get(pid, pd.NaT)
-                if pd.notna(htn_date):
-                    events.append((flag, htn_date))
-            else:
-                raw_date = flag_row[flag]
-                if pd.notna(raw_date):
-                    events.append((flag, pd.Timestamp(raw_date)))
-
-        if len(events) == 0:
-            continue
-
-        # Sort chronologically so cumulative flag state is built correctly
-        events.sort(key=lambda x: x[1])
-
-        flags_set: dict[str, int] = {f: 0 for f in flag_cols}
-
-        for flag_name, event_date in events:
-            flags_set[flag_name] = 1
-
-            # Age recovery differs by date type:
-            #   hypertension pseudo-date: (date - epoch).days / 365.25
-            #   ICD calendar date:        (date - DOB).days  / 365.25
-            if flag_name == "has_hypertension":
-                age_years = (event_date - _PSEUDO_EPOCH).days / DAYS_PER_YEAR
-            else:
-                pid_dob = dob.get(pid, pd.NaT)
-                if pd.isnull(pid_dob):
-                    continue
-                age_years = (event_date - pid_dob).days / DAYS_PER_YEAR
-
-            if age_years < 0:
-                continue
-
+        group = group.sort_values("_chadsvasc_age_years")
+        flags_set = {f: 0 for f in flag_cols}
+        for _, row in group.iterrows():
+            flags_set[row["flag"]] = 1
             rows.append({
                 "pid": pid,
-                "event": f"{flag_name}@age{age_years:.2f}",
-                "_chadsvasc_age_years": age_years,
+                "visit": f"{row['flag']}@age{row['_chadsvasc_age_years']:.2f}",
+                "_chadsvasc_age_years": row["_chadsvasc_age_years"],
                 "sex_covariate": float(pid_sex),
                 **{f: float(v) for f, v in flags_set.items()},
             })
 
     if len(rows) == 0:
-        print("  WARNING: _load_chadsvasc_data produced no rows")
+        print("  WARNING: _load_chadsvasc_data produced no rows after filtering")
         return pd.DataFrame()
 
     result = pd.DataFrame(rows)
-    result = result.set_index(["pid", "event"])
+    result["pid"] = result["pid"].astype(int)
+    result = result.set_index(["pid", "visit"])
     print(f"  CHA2DS2-VASc loader: {len(result)} flag events across "
           f"{result.index.get_level_values('pid').nunique()} participants")
     return result
@@ -701,10 +655,7 @@ def _load_chadsvasc_data(preload: pd.DataFrame | None = None) -> pd.DataFrame:
 def _compute_chadsvasc(df: pd.DataFrame) -> pd.DataFrame:
     """
     Compute CHA2DS2-VASc score for each event row.
-
-    Each row already carries cumulative binary flags and the age at the
-    triggering event (_chadsvasc_age_years). The age bracket contribution
-    is computed from that column.
+    Each row carries cumulative binary flags and the age at the event.
     """
     df = df.copy()
     age_years = df["_chadsvasc_age_years"]
@@ -719,7 +670,6 @@ def _compute_chadsvasc(df: pd.DataFrame) -> pd.DataFrame:
     score += (df["sex_covariate"] == 0).astype(float)  # female = 0 in UKB
 
     df["chadsvasc"] = score
-
     df["bin"] = pd.cut(
         score,
         bins=[-np.inf, 1, 2, np.inf],
@@ -835,17 +785,12 @@ SCORES: list[ScoreDefinition] = [
     ScoreDefinition(
         name="chadsvasc",
         required_fids={},
-        # All loading handled by custom_loader — age, sex, and ICD/HTN dates
-        # are fetched inside _load_chadsvasc_data. No covariate attachment
-        # or stub-DataFrame path is used.
         required_covariates=[],
         formula_fn=_compute_chadsvasc,
         output_type="categorical",
         bin_labels=["chadsvasc_low", "chadsvasc_moderate", "chadsvasc_high"],
-        # visits ignored when custom_loader is set — loader constructs its
-        # own (pid, event) index rather than (pid, visit).
         visits=[],
-        features=["chadsvasc"],                   
+        features=["chadsvasc"],
         custom_loader=_load_chadsvasc_data,
     ),
 ]
@@ -862,13 +807,7 @@ def compute_token_offsets(
 ) -> dict[str, dict[str, int]]:
     """
     Compute per-score local tokenizers with globally unique IDs.
-
-    Allocates contiguous ID blocks starting from base_id. Each score
-    gets its own dict[bin_label -> token_id], built only for scores
-    that have categorical output.
-
-    Returns:
-        dict mapping score.name -> {bin_label: token_id, ...}
+    Allocates contiguous ID blocks starting from base_id.
     """
     tokenizers: dict[str, dict[str, int]] = {}
     offset = base_id
@@ -900,11 +839,6 @@ def _load_sex(preload: pd.DataFrame | None = None) -> pd.Series:
 def _load_icd_dates(preload: pd.DataFrame | None = None) -> pd.DataFrame:
     """
     Return a DataFrame indexed by pid with one date column per ICD flag.
-    Each column contains the first-occurrence date as a datetime, or NaT.
-
-    Preserves raw dates so _load_chadsvasc_data can place tokens at the
-    correct event time. _attach_covariates collapses these to binary 0/1
-    for scores that still use the single-snapshot covariate approach.
     """
     global _icd_flags_cache
     if _icd_flags_cache is None:
@@ -941,8 +875,6 @@ def _attach_covariates(
         df["sex_covariate"] = sex.reindex(pids).values
 
     if "icd_flags" in covariates:
-        # _load_icd_dates returns raw date columns; collapse to binary here
-        # for scores that use the single-snapshot covariate approach.
         icd_dates = _load_icd_dates(preload=preload)
         pids = df.index.get_level_values("pid")
         for col in icd_dates.columns:
@@ -976,52 +908,9 @@ def _get_age_years(result_df: pd.DataFrame) -> pd.Series:
 
 
 # ===========================================================================
-# Builder: continuous
+# Custom-time biomarker writer
 # ===========================================================================
 
-
-def _build_continuous(
-    score: ScoreDefinition,
-    result_df: pd.DataFrame,
-) -> int:
-    """
-    Write continuous biomarker via build_biomarker() or the custom-time
-    variant for scores whose visits are not in _long_assessment_age().
-    """
-    feature_cols = score.features
-    assert feature_cols is not None
-
-    missing = [c for c in feature_cols if c not in result_df.columns]
-    if missing:
-        raise ValueError(
-            f"Score '{score.name}': formula_fn did not produce columns "
-            f"{missing}. Available: {list(result_df.columns)}"
-        )
-
-    bio_df = result_df[feature_cols].copy()
-    odir = BIOMARKER_DIR / score.name
-
-    # Use custom-time writer for any score carrying its own age column
-    # (currently PHQ-9). Standard scores use the assessment-age cache.
-    
-    if "_phq9_age_years" in result_df.columns:
-        _build_biomarker_custom_time(
-            bio_df=bio_df,
-            age_years=result_df["_phq9_age_years"],
-            features=feature_cols,
-            odir=odir,
-        )
-    elif "_chadsvasc_age_years" in result_df.columns:
-        _build_biomarker_custom_time(
-            bio_df=bio_df,
-            age_years=result_df["_chadsvasc_age_years"],
-            features=feature_cols,
-            odir=odir,
-        )
-    else:
-        build_biomarker(biomarker_df=bio_df, features=feature_cols, odir=odir)
-    
-    return len(bio_df)
 
 def _build_biomarker_custom_time(
     bio_df: pd.DataFrame,
@@ -1032,6 +921,9 @@ def _build_biomarker_custom_time(
     """
     Write biomarker files for scores where _long_assessment_age()
     does not cover the visit. Mirrors build_biomarker() from utils.py.
+
+    Handles any MultiIndex with 'pid' as the first level — the second
+    level name (e.g. 'visit', 'event') is preserved as-is.
     """
     odir = Path(odir)
     os.makedirs(odir, exist_ok=True)
@@ -1041,8 +933,15 @@ def _build_biomarker_custom_time(
     with open(odir / "features.yaml", "w") as f:
         yaml.dump(features, f, default_flow_style=False, sort_keys=False)
 
-    subjects = bio_df.reset_index()["pid"].to_numpy().astype(np.int32)
-    visits = bio_df.reset_index()["visit"].to_numpy().astype(str)
+    reset = bio_df.reset_index()
+    subjects = reset["pid"].to_numpy().astype(np.int32)
+
+    # Detect the second index level name — could be 'visit', 'event', etc.
+    second_level = bio_df.index.names[1] if len(bio_df.index.names) > 1 else "visit"
+    if second_level in reset.columns:
+        visits = reset[second_level].to_numpy().astype(str)
+    else:
+        visits = np.full(len(reset), "0", dtype=object)
 
     ukb_subjects = all_ukb_participants()
     not_in_ukb = ~np.isin(subjects, ukb_subjects)
@@ -1054,7 +953,7 @@ def _build_biomarker_custom_time(
     print(f"\t - has NaN in time: {has_nan_time.sum()}")
     is_valid &= ~has_nan_time
 
-    data_np = bio_df.to_numpy().astype(np.float32)
+    data_np = bio_df[features].to_numpy().astype(np.float32)
     has_nan_data = np.isnan(data_np).any(axis=1)
     print(f"\t - has NaN in data: {has_nan_data.sum()}")
     is_valid &= ~has_nan_data
@@ -1084,6 +983,49 @@ def _build_biomarker_custom_time(
 
 
 # ===========================================================================
+# Builder: continuous
+# ===========================================================================
+
+
+def _build_continuous(
+    score: ScoreDefinition,
+    result_df: pd.DataFrame,
+) -> int:
+    """Write continuous biomarker via build_biomarker() or custom-time variant."""
+    feature_cols = score.features
+    assert feature_cols is not None
+
+    missing = [c for c in feature_cols if c not in result_df.columns]
+    if missing:
+        raise ValueError(
+            f"Score '{score.name}': formula_fn did not produce columns "
+            f"{missing}. Available: {list(result_df.columns)}"
+        )
+
+    bio_df = result_df[feature_cols].copy()
+    odir = BIOMARKER_DIR / score.name
+
+    # Use custom-time writer for any score carrying its own age column
+    has_custom_time = any(
+        col in result_df.columns
+        for col in ("_phq9_age_years", "_chadsvasc_age_years")
+    )
+
+    if has_custom_time:
+        age_years = _get_age_years(result_df)
+        _build_biomarker_custom_time(
+            bio_df=bio_df,
+            age_years=age_years,
+            features=feature_cols,
+            odir=odir,
+        )
+    else:
+        build_biomarker(biomarker_df=bio_df, features=feature_cols, odir=odir)
+
+    return len(bio_df)
+
+
+# ===========================================================================
 # Builder: categorical
 # ===========================================================================
 
@@ -1093,10 +1035,7 @@ def _build_categorical(
     result_df: pd.DataFrame,
     local_tokenizer: dict[str, int],
 ) -> dict[str, int]:
-    """
-    Write categorical expansion pack via build_expansion_pack().
-    Uses the locally-constructed tokenizer passed in.
-    """
+    """Write categorical expansion pack via build_expansion_pack()."""
     cat_df = result_df[["bin"]].copy()
 
     age_years = _get_age_years(result_df)
@@ -1188,13 +1127,19 @@ def process_score(
         long_df = long_df.dropna(subset=fid_list)
         print(f"  After NaN removal: {len(long_df)}  (dropped {n_before - len(long_df)})")
     else:
+        # No FIDs and no custom loader — create stub indexed by (pid, visit)
         ukb_pids = all_ukb_participants()
-        visit_subset = [v for v in score.visits if v in VISITS]
+        visit_subset = [v for v in score.visits if v in VISITS] if score.visits else VISITS[:1]
         idx = pd.MultiIndex.from_product(
             [ukb_pids, visit_subset], names=["pid", "visit"]
         )
         long_df = pd.DataFrame(index=idx)
         print(f"  Stub rows (participants x visits): {len(long_df)}")
+
+    if len(long_df) == 0:
+        print(f"  WARNING: no data loaded for {score.name} — skipping")
+        print(f"  Elapsed: {time.time() - t0:.1f}s")
+        return summary
 
     # 2. Attach covariates -------------------------------------------------
     if score.required_covariates:
@@ -1275,10 +1220,7 @@ def process_score(
 def _write_updated_tokenizer(
     all_score_tokenizers: dict[str, dict[str, int]],
 ):
-    """
-    Merge all per-score local tokenizers into tokenizer.yaml.
-    Raises on collision with existing entries.
-    """
+    """Merge all per-score local tokenizers into tokenizer.yaml."""
     with open(TOKENIZER_PATH, "r") as f:
         tok = yaml.safe_load(f)
 
@@ -1286,6 +1228,7 @@ def _write_updated_tokenizer(
     for score_tok in all_score_tokenizers.values():
         all_new.update(score_tok)
 
+    # Check for collisions with existing entries
     collisions = [
         f"  '{name}': existing={tok[name]}, new={tid}"
         for name, tid in all_new.items()
@@ -1295,6 +1238,15 @@ def _write_updated_tokenizer(
         raise ValueError(
             "Token ID collisions in tokenizer.yaml:\n" + "\n".join(collisions)
         )
+
+    # Check for ID collisions among new tokens
+    id_to_name: dict[int, str] = {}
+    for name, tid in all_new.items():
+        if tid in id_to_name:
+            raise ValueError(
+                f"Duplicate token ID {tid}: '{id_to_name[tid]}' and '{name}'"
+            )
+        id_to_name[tid] = name
 
     tok.update(all_new)
     with open(TOKENIZER_PATH, "w") as f:
@@ -1306,8 +1258,11 @@ def _write_updated_tokenizer(
 
 def _write_updated_panel(scores: list[ScoreDefinition]):
     """
-    Append continuous score entries to panel.yaml using synthetic fid keys
-    that match the stored feature columns, not the source UKB field IDs.
+    Append continuous score entries to panel.yaml.
+
+    Uses synthetic fid keys matching the feature columns (not the raw UKB
+    field IDs). The _derived flag signals that gather.py should not attempt
+    to load these as raw UKB fields.
     """
     panel_path = Path("dictionary/panel.yaml")
     with open(panel_path, "r") as f:
@@ -1355,11 +1310,8 @@ if __name__ == "__main__":
     all_fids: list[str] = []
     for s in SCORES:
         all_fids.extend(list(s.required_fids.keys()))
-    # Standard covariate fields
     all_fids.extend(["31", "34", PHQ9_DATE_FID])
-    # ICD first-occurrence date fields for CHA2DS2-VASc
     all_fids.extend(list(ICD_FLAG_FIELDS.values()))
-    # Hypertension supplementary evidence: SBP and self-reported medication
     all_fids.extend([HTN_SBP_FIELD, HTN_SELF_REPORT_FIELD])
     all_fids = list(set(all_fids))
 
@@ -1368,7 +1320,7 @@ if __name__ == "__main__":
     preload_df = load_fids(all_fids)
     print(f"  Preload: {(time.time() - t_pre) / 60.0:.1f} min")
 
-    # Compute per-score local tokenizers (no global mutable state)
+    # Compute per-score local tokenizers
     score_tokenizers = compute_token_offsets(SCORES, _BASE_NEXT_TOKEN_ID)
     print(f"\nToken ID allocation ({_BASE_NEXT_TOKEN_ID}+):")
     for sname, stok in score_tokenizers.items():
