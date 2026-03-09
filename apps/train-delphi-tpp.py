@@ -38,6 +38,7 @@ class TrainConfig(TrainBaseConfig):
         if self.additional_dx_token:
             self.model.vocab_size = 1271
             self.model.dx_token   = 1270   # ← same place, same reasoning
+            self.model.self_terminate_except = [1, 1270]
         elif self.break_clusters:
             self.model.dx_token   = 1      # falls back to NO_EVENT_TOKEN
         
