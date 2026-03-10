@@ -724,9 +724,6 @@ class Delphi2M(nn.Module):
             return idx, age
             
         age = self.reassign_synthetic_times(idx, age, mode=mode, generator=generator)
-        age = self.reassign_synthetic_times(
-            idx, age, mode=mode, generator=generator
-        )
 
         sort_idx = torch.argsort(age, dim=1, stable=True)
         idx = torch.gather(idx, 1, sort_idx)
