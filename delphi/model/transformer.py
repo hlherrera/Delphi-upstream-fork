@@ -548,21 +548,19 @@ class Delphi2M(nn.Module):
         }
     
     @torch.no_grad()
-    def compute_interval_rates(
-            self,
-            idx: torch.Tensor,
-            age: torch.Tensor,
-        ) -> torch.Tensor:
-            """
-            Lightweight no-gradient forward pass to obtain the model's total
-            event rate at every sequence position.  Used to parameterise the
-            truncated exponential for time reassignment.
-            Args:
-                idx: (B, L) token indices
-                age: (B, L) token ages in days
-            Returns:
-                rates: (B, L) total intensity  Σ_v exp(logit_v)  at each position
-            """
+    def compute_interval_rates(self, idx: torch.Tensor, age: torch.Tensor) -> torch.Tensor:
+        """
+        Lightweight no-gradient forward pass to obtain the model's
+        per-event-type intensities at every sequence position.
+        Args:
+            idx: (B, L) token indices
+            age: (B, L) token ages in days
+        Returns:
+            log_rates: (B, L, V) log-intensities (logits) at each position
+        """
+        was_training = self.training
+        self.eval()
+        try:
             tok_emb = self.transformer.wte(idx)
             age_emb = self.transformer.wae(age.unsqueeze(-1))
             x = tok_emb + age_emb
@@ -583,10 +581,10 @@ class Delphi2M(nn.Module):
                     "{'default', 'homo_poisson', 'homo_cluster_poisson'})"
                 )
             logits = self.lm_head(x)  # (B, L, V)
-            # Total rate = sum of per-event-type rates
-            rates = torch.exp(torch.logsumexp(logits, dim=-1))  # (B, L)
-            return rates
-    
+            return logits
+        finally:
+            if was_training:
+                self.train()
     @torch.no_grad()
     def reassign_synthetic_times(
         self,
@@ -597,18 +595,18 @@ class Delphi2M(nn.Module):
     ) -> torch.Tensor:
         """
         Vectorized replacement of synthetic times using right-truncated
-        exponentials parameterised by the model's own rate estimates.
+        exponentials parameterised by each token's own event-type rate
+        from the model's predictions at the left boundary.
         Args:
             idx:  (B, L) token indices
             age:  (B, L) ages in days
-            mode: "sampling" or "deterministic"; defaults to config
+            mode: "sampling" or "deterministic"; defaults to "deterministic"
+            generator: optional torch.Generator for reproducibility
         Returns:
             age_new: (B, L) with reassigned synthetic times
         """
-
         if mode is None:
             mode = "deterministic"
-           
         dx_token = self.config.dx_token
         if dx_token is None:
             raise RuntimeError(
@@ -620,53 +618,83 @@ class Delphi2M(nn.Module):
         is_syn = info["is_synthetic"]  # (B, L)
         if not is_syn.any():
             return age
-        # ── Get rates from lightweight forward pass ──
-        rates = self.compute_interval_rates(idx, age)  # (B, L)
-        # ── Gather parameters for all synthetic positions at once ──
+        # ── Get per-type logits from lightweight forward pass ──
+        logits = self.compute_interval_rates(idx, age)  # (B, L, V)
+        # ── Gather parameters for all synthetic positions ──
         t_left = info["t_left"]       # (B, L)
         t_right = info["t_right"]     # (B, L)
         rate_src = info["rate_src"]   # (B, L)
-        interval_id = info["interval_id"]  # (B, L)
-        # Rate at the left boundary for each synthetic token
-        lam = torch.gather(rates, 1, rate_src)  # (B, L)
-        R = t_right - t_left                     # (B, L)
-        # Mask to only synthetic positions
-        lam_syn = lam[is_syn]   # (N_syn,)
-        R_syn = R[is_syn]       # (N_syn,)
-        tl_syn = t_left[is_syn] # (N_syn,)
-        EPS = 1e-3
-        lam_syn = torch.clamp(lam_syn, min=EPS)
-        R_syn = torch.clamp(R_syn, min=1e-6)
+        # Gather the full logit vector at each rate source position: (B, L, V)
+        V = logits.shape[-1]
+        rate_src_expanded = rate_src.unsqueeze(-1).expand(-1, -1, V)  # (B, L, V)
+        src_logits = torch.gather(logits, 1, rate_src_expanded)       # (B, L, V)
+        # For each synthetic token, look up the rate for its specific event type
+        token_ids = idx.clone()  # (B, L)
+        token_ids_expanded = token_ids.unsqueeze(-1)  # (B, L, 1)
+        per_token_logits = torch.gather(src_logits, 2, token_ids_expanded).squeeze(-1)  # (B, L)
+        # Extract only the synthetic positions
+        lam_syn = torch.exp(per_token_logits[is_syn])  # (N_syn,)
+        R_syn = (t_right - t_left)[is_syn]              # (N_syn,)
+        tl_syn = t_left[is_syn]                         # (N_syn,)
+        
+        
+        # In reassign_synthetic_times, replace fixed EPS:
+        EPS_FRAC = 0.01  # 1% of interval
+        EPS_MIN = 0.1    # minimum 0.1 days — survives float32 at age ~50000
+        EPS = torch.clamp(R_syn * EPS_FRAC, min=EPS_MIN)
+
+        lam_safe = lam_syn.clamp(min=1e-12)
+        a = EPS
+        b = (R_syn - EPS).clamp(min=2 * EPS)
+        
         if mode == "sampling":
-            # Inverse CDF: delta = -(1/λ) ln(1 - u(1 - exp(-λR)))
-            u     = torch.rand(
+            # CDF at interval boundaries
+            F_a = -torch.expm1(-lam_safe * a)  # 1 - exp(-λa)
+            F_b = -torch.expm1(-lam_safe * b)  # 1 - exp(-λb)
+        
+            u = torch.rand(
                 lam_syn.shape,
                 dtype=lam_syn.dtype,
                 device=lam_syn.device,
                 generator=generator,
             )
-            cdf_R = -torch.expm1(-lam_syn * R_syn)  # = 1 - exp(-λR)
-            inner = torch.clamp(1.0 - u * cdf_R, min=1e-12)
-            delta = -(1.0 / lam_syn) * torch.log(inner)
-            upper = (R_syn - EPS).clamp(min=EPS)
-            delta = torch.max(torch.min(delta, upper), torch.full_like(delta, EPS))
+            
+        
+            # inverse CDF mapping u ∈ (0,1) → (a, b) exactly
+            inner = torch.clamp(1.0 - (F_a + u * (F_b - F_a)), min=1e-12)
+            delta = -(1.0 / lam_safe) * torch.log(inner)
+            
+            # instead of clamping all tokens to the same boundary value lam_max
+            # when delta collapses due to extreme rates, randomise within (0.001, EPS)
+            degenerate = delta < EPS
+            if degenerate.any():
+                print("degenerate: ", delta, " < EPS: ", EPS)
+                u_fallback = torch.rand(
+                    degenerate.sum(),
+                    dtype=lam_syn.dtype,
+                    device=lam_syn.device,
+                    generator=generator,
+                )
+                delta[degenerate] = 0.001 + u_fallback * (EPS[degenerate] - 0.001)
 
+        
         else:  # deterministic
-            # E[X | X<R] = 1/λ - R/(exp(λR) - 1)
-            lam_R = lam_syn * R_syn
-            # Numerically stable computation:
-            #   when λR is large:  R/(exp(λR)-1) ≈ 0  → E ≈ 1/λ
-            #   when λR is small:  Taylor → E ≈ R/2
-            exp_term = torch.exp(lam_R.clamp(max=30.0))
-            expected = (1.0 / lam_syn) - R_syn / (exp_term - 1.0)
-            # For very small λR, use the Taylor approximation
-            small_mask = lam_R < 1e-4
-            expected = torch.where(small_mask, R_syn / 2.0, expected)
-            upper = (R_syn - EPS).clamp(min=EPS)
-            delta = torch.max(torch.min(expected, upper), torch.full_like(expected, EPS))
+            # E[X | a < X < b] for TruncExp
+            exp_a = torch.exp(-lam_safe * a)
+            exp_b = torch.exp(-lam_safe * b)
+            denom = (exp_a - exp_b).clamp(min=1e-12)
+            delta = (a * exp_a - b * exp_b) / denom + 1.0 / lam_safe
+        
+            # Taylor fallback for very small λ(b-a): E → (a+b)/2
+            small = (lam_safe * (b - a)) < 1e-4
+            delta = torch.where(small, (a + b) * 0.5, delta)
 
-        new_times = tl_syn + delta   # (N_syn,) — each token keeps its own time
-
+            degenerate       = delta < EPS
+            delta = torch.where(degenerate, (0.001 + EPS) * 0.5, delta)
+        
+        new_times = tl_syn + delta
+    
+        
         # Each synthetic token gets its own sampled/expected time scattered
         # back to its own position. No detachment between tokens and times.
         # The global argsort in prepare_batch then physically relocates tokens
@@ -679,7 +707,7 @@ class Delphi2M(nn.Module):
 
         return age_new
     
-    torch.no_grad()
+    @torch.no_grad()
     def prepare_batch(
         self,
         idx: torch.Tensor,
@@ -696,6 +724,10 @@ class Delphi2M(nn.Module):
             return idx, age
             
         age = self.reassign_synthetic_times(idx, age, mode=mode, generator=generator)
+        age = self.reassign_synthetic_times(
+            idx, age, mode=mode, generator=generator
+        )
+
         sort_idx = torch.argsort(age, dim=1, stable=True)
         idx = torch.gather(idx, 1, sort_idx)
         age = torch.gather(age, 1, sort_idx)

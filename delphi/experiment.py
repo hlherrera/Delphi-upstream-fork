@@ -235,117 +235,98 @@ class BaseTrainer:
                 generator=self.synthetic_rng,
             )
             
-            #full_age = full_age.detach()
-            
-            # ── diagnostic block ──────────────────────────────────────────
-            if self.iter_num % 250 == 0:
-                with torch.no_grad():
-                    # ── feedback loop diagnostic ──────────────────────────────
-                    rates = self.raw_model.compute_interval_rates(idx, age)
-                    
-                    info   = self.raw_model.identify_intervals(
-                        full_idx[:, :-1], full_age[:, :-1],
-                        dx_token=self.raw_model.config.dx_token,
-                        ignore_tokens=self.raw_model.config.ignore_tokens,
-                    )
-                    is_syn = info["is_synthetic"]
-            
-                    if is_syn.any():
-                        syn_rates  = rates[is_syn]
-                        real_mask  = ~is_syn & (idx != 0)
-                        real_rates = rates[real_mask]
-            
-                        dt      = targets_age - age
-                        syn_dt  = dt[is_syn]
-                        real_dt = dt[real_mask]
-            
-                        print(
-                            f"\n[iter {self.iter_num}] FEEDBACK LOOP DIAGNOSTIC\n"
-                            f"  synthetic rates:       mean={syn_rates.mean():.4f}  "
-                            f"max={syn_rates.max():.4f}\n"
-                            f"  real rates:            mean={real_rates.mean():.4f}  "
-                            f"max={real_rates.max():.4f}\n"
-                            f"  ratio syn/real rates:  "
-                            f"{syn_rates.mean()/real_rates.mean():.4f}\n"
-                            f"  synthetic dt:          mean={syn_dt.mean():.6f}  "
-                            f"min={syn_dt.min():.6f}\n"
-                            f"  real dt:               mean={real_dt.mean():.6f}  "
-                            f"min={real_dt.min():.6f}\n"
-                            f"  frac syn dt < 0.01:    "
-                            f"{(syn_dt < 0.01).float().mean():.4f}\n"
-                        )
-                    # ── end feedback loop diagnostic ──────────────────────────
-            
             # rederive input and targets from sorted full sequence
             idx         = full_idx[:, :-1]
             age         = full_age[:, :-1]
             targets     = full_idx[:, 1:]
             targets_age = full_age[:, 1:]
 
-            #age = age.detach()
+            # ── compute diagnostics for logging ──────────────────────────────
+            # with torch.no_grad():
+            #     rates = self.raw_model.compute_interval_rates(idx, age)
+            #     info  = self.raw_model.identify_intervals(
+            #         idx, age,
+            #         dx_token=self.raw_model.config.dx_token,
+            #         ignore_tokens=self.raw_model.config.ignore_tokens,
+            #     )
+            #     is_syn   = info["is_synthetic"]
+            #     rate_src = info["rate_src"]
+            #     delta_t  = targets_age - age
+            #     valid    = (idx != 0) & (targets != 0)
+            #     # synthetic-specific delta_t: only positions where current token is synthetic
+            #     # and the next token (target) is also valid
+            #     syn_and_valid = is_syn & (targets != 0)
 
-            if self.iter_num % 250 == 0:
-                with torch.no_grad():
-                    # ── sequence integrity diagnostic ──────────────────────────
-                    dt = targets_age - age
-                    valid = (idx != 0) & (targets != 0)  # exclude padding
-        
-                    # 1. negative delta_t — sequence alignment broken
-                    n_negative = (dt[valid] < 0).sum().item()
-                    min_dt     = dt[valid].min().item()
-        
-                    # 2. check age ordering — should be non-decreasing per row
-                    age_diff = torch.diff(age, dim=1)
-                    real_pos = idx[:, 1:] != 0  # exclude padding transitions
-                    n_age_violations = (age_diff[real_pos] < 0).sum().item()
-        
-                    # 3. check targets_age > age at every valid position
-                    n_target_violations = (dt[valid] < 0).sum().item()
-        
-                    # 4. check padding is on the left only
-                    # find first real token per row
-                    first_real = (idx != 0).float().argmax(dim=1)
-                    # check no padding after first real token
-                    pad_after_real = 0
-                    for b in range(idx.shape[0]):
-                        fr = first_real[b].item()
-                        if (idx[b, int(fr):] == 0).any():
-                            pad_after_real += 1
-        
-                    # 5. check dx_token ages match t_right boundaries
-                    is_dx = full_idx == self.raw_model.config.dx_token
-                    if is_dx.any():
-                        dx_ages = full_age[is_dx]
-                        print(
-                            f"\n[iter {self.iter_num}] SEQUENCE INTEGRITY DIAGNOSTIC\n"
-                            f"  negative delta_t count:      {n_negative}\n"
-                            f"  min delta_t:                 {min_dt:.6f}\n"
-                            f"  age ordering violations:     {n_age_violations}\n"
-                            f"  target_age < age count:      {n_target_violations}\n"
-                            f"  padding after real token:    {pad_after_real} rows\n"
-                            f"  dx_token age range:          "
-                            f"min={dx_ages.min():.2f} max={dx_ages.max():.2f}\n"
-                            f"  idx shape:                   {idx.shape}\n"
-                            f"  age min/max:                 "
-                            f"{age[valid].min():.2f} / {age[valid].max():.2f}\n"
-                            f"  targets_age min/max:         "
-                            f"{targets_age[valid].min():.2f} / "
-                            f"{targets_age[valid].max():.2f}\n"
-                        )
-                    else:
-                        print(
-                            f"\n[iter {self.iter_num}] SEQUENCE INTEGRITY DIAGNOSTIC\n"
-                            f"  negative delta_t count:      {n_negative}\n"
-                            f"  min delta_t:                 {min_dt:.6f}\n"
-                            f"  age ordering violations:     {n_age_violations}\n"
-                            f"  target_age < age count:      {n_target_violations}\n"
-                            f"  padding after real token:    {pad_after_real} rows\n"
-                            f"  WARNING: no dx_token found in this batch\n"
-                        )
-                    # ── end sequence integrity diagnostic ──────────────────────
+
+            with torch.no_grad():
+                logits_all = self.raw_model.compute_interval_rates(idx, age)  # (B, L, V)
+                total_rates = torch.exp(torch.logsumexp(logits_all, dim=-1))  # (B, L)
                 
+                info = self.raw_model.identify_intervals(
+                    idx, age,
+                    dx_token=self.raw_model.config.dx_token,
+                    ignore_tokens=self.raw_model.config.ignore_tokens,
+                )
+                is_syn = info["is_synthetic"]
+                rate_src = info["rate_src"]
+                delta_t = targets_age - age
+                valid = (idx != 0) & (targets != 0)
+                real_and_valid = valid & ~is_syn
+                syn_and_valid = is_syn & (targets != 0)
+    
             with self.ctx:
                 _, loss, _ = self.model(idx, age, targets, targets_age)
+    
+            loss["diagnostics/rate_mean"] = total_rates[idx != 0].mean()
+            loss["diagnostics/rate_max"]  = total_rates[idx != 0].max()
+
+            if is_syn.any():
+                # Total rate at left boundary (for diagnostics)
+                lam_total_at_src = torch.gather(total_rates, 1, rate_src)[is_syn]
+                loss["diagnostics/rate_syn_mean"]   = lam_total_at_src.mean()
+                loss["diagnostics/rate_syn_max"]    = lam_total_at_src.max()
+                loss["diagnostics/rate_syn_median"] = lam_total_at_src.median()
+                # Per-token rate at left boundary
+                V = logits_all.shape[-1]
+                rate_src_expanded = rate_src.unsqueeze(-1).expand(-1, -1, V)  # (B, L, V)
+                src_logits = torch.gather(logits_all, 1, rate_src_expanded)   # (B, L, V)
+                token_ids = idx.unsqueeze(-1)                                  # (B, L, 1)
+                per_token_log_rate = torch.gather(src_logits, 2, token_ids).squeeze(-1)  # (B, L)
+                per_token_rate_syn = torch.exp(per_token_log_rate[is_syn])
+                loss["diagnostics/rate_per_token_syn_mean"]   = per_token_rate_syn.mean()
+                loss["diagnostics/rate_per_token_syn_median"] = per_token_rate_syn.median()
+                delta_from_left = age[is_syn] - info["t_left"][is_syn]
+                loss["diagnostics/delta_from_left_mean"]   = delta_from_left.mean()
+                loss["diagnostics/delta_from_left_median"] = delta_from_left.median()
+                loss["diagnostics/delta_from_left_min"]    = delta_from_left.min()
+                if syn_and_valid.any():
+                    delta_t_syn = delta_t[syn_and_valid]
+                    loss["diagnostics/delta_t_syn_mean"]       = delta_t_syn.mean()
+                    loss["diagnostics/delta_t_syn_median"]     = delta_t_syn.median()
+                    loss["diagnostics/delta_t_syn_min"]        = delta_t_syn.min()
+                    loss["diagnostics/delta_t_syn_max"]        = delta_t_syn.max()
+                    loss["diagnostics/delta_t_syn_zero_count"] = (delta_t_syn == 0).sum().float()
+                    loss["diagnostics/delta_t_syn_zero_frac"]  = (delta_t_syn == 0).float().mean()
+                else:
+                    for key in [
+                        "diagnostics/delta_t_syn_mean", "diagnostics/delta_t_syn_median",
+                        "diagnostics/delta_t_syn_min", "diagnostics/delta_t_syn_max",
+                        "diagnostics/delta_t_syn_zero_count", "diagnostics/delta_t_syn_zero_frac",
+                    ]:
+                        loss[key] = delta_t.new_tensor(float('nan'))
+            else:
+                for key in [
+                    "diagnostics/rate_syn_mean", "diagnostics/rate_syn_max",
+                    "diagnostics/rate_syn_median",
+                    "diagnostics/rate_per_token_syn_mean", "diagnostics/rate_per_token_syn_median",
+                    "diagnostics/delta_from_left_mean", "diagnostics/delta_from_left_median",
+                    "diagnostics/delta_from_left_min",
+                    "diagnostics/delta_t_syn_mean", "diagnostics/delta_t_syn_median",
+                    "diagnostics/delta_t_syn_min", "diagnostics/delta_t_syn_max",
+                    "diagnostics/delta_t_syn_zero_count", "diagnostics/delta_t_syn_zero_frac",
+                ]:
+                    loss[key] = delta_t.new_tensor(float('nan'))
+                    
         else:
             with self.ctx:
                 _, loss, _ = self.model(*batch_data)
@@ -356,6 +337,19 @@ class BaseTrainer:
     def estimate_loss(self, *args, **kwargs) -> tuple[dict, dict]:
         self.model.eval()
         eval_loss = {}
+        DIAG_KEYS = {k for k in [
+            "diagnostics/rate_mean", "diagnostics/rate_max",
+            "diagnostics/rate_syn_mean", "diagnostics/rate_syn_max",
+            "diagnostics/rate_syn_median",
+            "diagnostics/rate_per_token_syn_mean", "diagnostics/rate_per_token_syn_median",
+            "diagnostics/delta_t_real_mean",
+            "diagnostics/delta_t_syn_mean", "diagnostics/delta_t_syn_min",
+            "diagnostics/delta_t_syn_max",
+            "diagnostics/delta_from_left_mean", "diagnostics/delta_from_left_min",
+            "diagnostics/delta_from_left_median",
+            "diagnostics/delta_t_syn_median",
+            "diagnostics/delta_t_syn_zero_count", "diagnostics/delta_t_syn_zero_frac",
+        ]}
         for split in ["train", "val"]:
             eval_ds = self.train_ds if split == "train" else self.val_ds
             estimate_iter = train_iter(
@@ -367,20 +361,17 @@ class BaseTrainer:
             )
             split_loss = defaultdict(float)
             for _ in range(self.cfg.eval_iters):
-
-                batch_idx = next(estimate_iter)
+                batch_idx  = next(estimate_iter)
                 batch_data = eval_ds.get_batch(batch_idx)
-                loss = self.mini_step(batch_data=batch_data)
-
+                loss       = self.mini_step(batch_data=batch_data)
                 for key in loss.keys():
-                    split_loss[key] += loss[key].item()
+                    if key not in DIAG_KEYS:
+                        split_loss[key] += loss[key].item()
             split_loss = dict(split_loss)
             for key in split_loss.keys():
                 split_loss[key] /= self.cfg.eval_iters
             eval_loss[split] = split_loss
-
         self.model.train()
-
         return eval_loss["train"], eval_loss["val"]
 
     def train(self):
@@ -414,8 +405,9 @@ class BaseTrainer:
                     loss = self.mini_step(batch_data=batch_data)
 
                 # backward pass, with gradient scaling if training in fp16
-                loss_agg = sum([loss[key] for key in loss.keys()])
-                self.scaler.scale(loss_agg).backward()  # type: ignore
+                DIAG_KEYS = {k for k in loss.keys() if k.startswith("diagnostics/")}
+                loss_agg = sum([loss[key] for key in loss.keys() if key not in DIAG_KEYS])
+                self.scaler.scale(loss_agg).backward()
 
             # clip the gradient
             if self.cfg.optim.grad_clip != 0.0:
