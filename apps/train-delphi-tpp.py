@@ -1,6 +1,6 @@
 import os
 from dataclasses import dataclass, field
-
+import numpy
 import torch
 from omegaconf import OmegaConf
 
@@ -9,6 +9,22 @@ from delphi.data.ukb import UKBDataset
 from delphi.experiment import BaseTrainer, TrainBaseConfig
 from delphi.model import Delphi2M, Delphi2MConfig
 
+LIFESTYLE = [
+    "bmi_low",
+    "bmi_mid",
+    "bmi_high",
+    "smoking_low",
+    "smoking_mid",
+    "smoking_high",
+    "alcohol_low",
+    "alcohol_mid",
+    "alcohol_high",
+]
+
+SEX = ["female", "male"]
+
+NO_EVENT_TOKEN = 1
+DEATH_TOKEN = 1269
 
 @dataclass
 class TrainConfig(TrainBaseConfig):
@@ -34,17 +50,24 @@ class TrainConfig(TrainBaseConfig):
     def __post_init__(self):
         if "cluster" in self.model.loss:
             assert not self.break_clusters
-
         if self.additional_dx_token:
             self.model.vocab_size = 1271
-            self.model.dx_token   = 1270   # ← same place, same reasoning
+            self.model.dx_token = 1270
             self.model.self_terminate_except = [1, 1270]
         elif self.break_clusters:
-            self.model.dx_token   = 1      # falls back to NO_EVENT_TOKEN
+            raise ValueError(
+                "break_clusters=True with additional_dx_token=False is not supported. "
+                "Without a dedicated dx_token, every no_event token (id=1) would be "
+                "treated as a cluster boundary, fragmenting the timeline into tiny "
+                "intervals and producing nonsensical time reassignments. "
+                "Set additional_dx_token=True to use a proper sentinel token.")
         
 
 def experiment(cfg: TrainConfig):
-
+    if cfg.additional_dx_token:
+        assert cfg.break_clusters, \
+            "additional_dx_token=True requires break_clusters=True"
+        
     print(f"CUDA available: {torch.cuda.is_available()}")
     print(
         f"Environment vars: RANK={os.environ.get('RANK')}, WORLD_SIZE={os.environ.get('WORLD_SIZE')}"
@@ -74,6 +97,14 @@ def experiment(cfg: TrainConfig):
         deterministic=True,
     )
 
+    # Set whitelist from dataset tokenizer (matching dissolve_clusters)
+    cfg.model.whitelist = numpy.concatenate((
+        numpy.array([NO_EVENT_TOKEN]),
+        numpy.array([DEATH_TOKEN]),
+        train_ds.sex_tokens,
+        train_ds.lifestyle_tokens,
+    )).tolist()
+    
     if cfg.init_from == "scratch":
         model = Delphi2M(cfg.model)
     else:

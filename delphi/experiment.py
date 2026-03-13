@@ -225,80 +225,59 @@ class BaseTrainer:
     
         if self.raw_model.config.dx_token is not None:
             idx, age, targets, targets_age = batch_data
-            
+    
             full_idx = torch.cat([idx, targets[:, [-1]]], dim=1)
             full_age = torch.cat([age, targets_age[:, [-1]]], dim=1)
-        
+    
             full_idx, full_age = self.raw_model.prepare_batch(
                 full_idx, full_age,
                 mode=self.cfg.time_reassign_mode,
                 generator=self.synthetic_rng,
             )
-            
-            # rederive input and targets from sorted full sequence
+    
             idx         = full_idx[:, :-1]
             age         = full_age[:, :-1]
             targets     = full_idx[:, 1:]
             targets_age = full_age[:, 1:]
-
-            # ── compute diagnostics for logging ──────────────────────────────
-            # with torch.no_grad():
-            #     rates = self.raw_model.compute_interval_rates(idx, age)
-            #     info  = self.raw_model.identify_intervals(
-            #         idx, age,
-            #         dx_token=self.raw_model.config.dx_token,
-            #         ignore_tokens=self.raw_model.config.ignore_tokens,
-            #     )
-            #     is_syn   = info["is_synthetic"]
-            #     rate_src = info["rate_src"]
-            #     delta_t  = targets_age - age
-            #     valid    = (idx != 0) & (targets != 0)
-            #     # synthetic-specific delta_t: only positions where current token is synthetic
-            #     # and the next token (target) is also valid
-            #     syn_and_valid = is_syn & (targets != 0)
-
-
+    
             with torch.no_grad():
-                logits_all = self.raw_model.compute_interval_rates(idx, age)  # (B, L, V)
-                total_rates = torch.exp(torch.logsumexp(logits_all, dim=-1))  # (B, L)
-                
-                info = self.raw_model.identify_intervals(
+                rates = self.raw_model.compute_interval_rates(idx, age)
+                info  = self.raw_model.identify_intervals(
                     idx, age,
                     dx_token=self.raw_model.config.dx_token,
-                    ignore_tokens=self.raw_model.config.ignore_tokens,
+                    whitelist = self.raw_model.config.whitelist,
                 )
-                is_syn = info["is_synthetic"]
-                rate_src = info["rate_src"]
-                delta_t = targets_age - age
-                valid = (idx != 0) & (targets != 0)
+                is_syn         = info["is_synthetic"]
+                rate_src       = info["rate_src"]
+                delta_t        = targets_age - age
+                valid          = (idx != 0) & (targets != 0)
                 real_and_valid = valid & ~is_syn
-                syn_and_valid = is_syn & (targets != 0)
+                syn_and_valid  = is_syn & (targets != 0)
     
             with self.ctx:
                 _, loss, _ = self.model(idx, age, targets, targets_age)
     
-            loss["diagnostics/rate_mean"] = total_rates[idx != 0].mean()
-            loss["diagnostics/rate_max"]  = total_rates[idx != 0].max()
-
+            # ── Scalar diagnostics ──
+            loss["diagnostics/rate_mean"]         = rates[idx != 0].mean()
+            loss["diagnostics/rate_max"]          = rates[idx != 0].max()
+            loss["diagnostics/delta_t_real_mean"] = delta_t[real_and_valid].mean()
+    
             if is_syn.any():
-                # Total rate at left boundary (for diagnostics)
-                lam_total_at_src = torch.gather(total_rates, 1, rate_src)[is_syn]
-                loss["diagnostics/rate_syn_mean"]   = lam_total_at_src.mean()
-                loss["diagnostics/rate_syn_max"]    = lam_total_at_src.max()
-                loss["diagnostics/rate_syn_median"] = lam_total_at_src.median()
-                # Per-token rate at left boundary
-                V = logits_all.shape[-1]
-                rate_src_expanded = rate_src.unsqueeze(-1).expand(-1, -1, V)  # (B, L, V)
-                src_logits = torch.gather(logits_all, 1, rate_src_expanded)   # (B, L, V)
-                token_ids = idx.unsqueeze(-1)                                  # (B, L, 1)
-                per_token_log_rate = torch.gather(src_logits, 2, token_ids).squeeze(-1)  # (B, L)
-                per_token_rate_syn = torch.exp(per_token_log_rate[is_syn])
-                loss["diagnostics/rate_per_token_syn_mean"]   = per_token_rate_syn.mean()
-                loss["diagnostics/rate_per_token_syn_median"] = per_token_rate_syn.median()
+                rate_src_3d = rate_src.unsqueeze(-1).expand_as(rates)
+                src_rates = torch.gather(rates, 1, rate_src_3d)
+                token_rates = torch.gather(
+                    src_rates, 2, idx.unsqueeze(-1)
+                ).squeeze(-1)
+                lam_syn = token_rates[is_syn]
+                loss["diagnostics/rate_syn_mean"]   = lam_syn.mean()
+                loss["diagnostics/rate_syn_max"]    = lam_syn.max()
+                loss["diagnostics/rate_syn_median"] = lam_syn.median()
+    
                 delta_from_left = age[is_syn] - info["t_left"][is_syn]
                 loss["diagnostics/delta_from_left_mean"]   = delta_from_left.mean()
                 loss["diagnostics/delta_from_left_median"] = delta_from_left.median()
                 loss["diagnostics/delta_from_left_min"]    = delta_from_left.min()
+    
                 if syn_and_valid.any():
                     delta_t_syn = delta_t[syn_and_valid]
                     loss["diagnostics/delta_t_syn_mean"]       = delta_t_syn.mean()
@@ -307,6 +286,33 @@ class BaseTrainer:
                     loss["diagnostics/delta_t_syn_max"]        = delta_t_syn.max()
                     loss["diagnostics/delta_t_syn_zero_count"] = (delta_t_syn == 0).sum().float()
                     loss["diagnostics/delta_t_syn_zero_frac"]  = (delta_t_syn == 0).float().mean()
+
+                    zero_mask = delta_t_syn == 0
+                    loss["diagnostics/delta_t_syn_zero_count"] = zero_mask.sum().float()
+                    loss["diagnostics/delta_t_syn_zero_frac"]  = zero_mask.float().mean()
+                
+                    if zero_mask.any():
+                        # Which positions have zero delta?
+                        syn_positions = torch.where(syn_and_valid)
+                        zero_b = syn_positions[0][zero_mask]
+                        zero_s = syn_positions[1][zero_mask]
+                        # What token is at position i and i+1?
+                        cur_tokens = idx[zero_b, zero_s]
+                        next_tokens = targets[zero_b, zero_s]
+                        cur_ages = age[zero_b, zero_s]
+                        next_ages = targets_age[zero_b, zero_s]
+                        # Log first occurrence for debugging
+                        loss["diagnostics/zero_dt_cur_token"]  = cur_tokens[0].float()
+                        loss["diagnostics/zero_dt_next_token"] = next_tokens[0].float()
+                        loss["diagnostics/zero_dt_cur_age"]    = cur_ages[0]
+                        loss["diagnostics/zero_dt_next_age"]   = next_ages[0]
+                    else:
+                        for key in [
+                            "diagnostics/zero_dt_cur_token", "diagnostics/zero_dt_next_token",
+                            "diagnostics/zero_dt_cur_age", "diagnostics/zero_dt_cur_age",
+                            "diagnostics/zero_dt_next_age"
+                        ]:
+                            loss[key] = delta_t.new_tensor(float('nan'))
                 else:
                     for key in [
                         "diagnostics/delta_t_syn_mean", "diagnostics/delta_t_syn_median",
@@ -318,7 +324,6 @@ class BaseTrainer:
                 for key in [
                     "diagnostics/rate_syn_mean", "diagnostics/rate_syn_max",
                     "diagnostics/rate_syn_median",
-                    "diagnostics/rate_per_token_syn_mean", "diagnostics/rate_per_token_syn_median",
                     "diagnostics/delta_from_left_mean", "diagnostics/delta_from_left_median",
                     "diagnostics/delta_from_left_min",
                     "diagnostics/delta_t_syn_mean", "diagnostics/delta_t_syn_median",
@@ -326,7 +331,86 @@ class BaseTrainer:
                     "diagnostics/delta_t_syn_zero_count", "diagnostics/delta_t_syn_zero_frac",
                 ]:
                     loss[key] = delta_t.new_tensor(float('nan'))
-                    
+    
+            # ── Tensor diagnostics for wandb heatmaps ──
+            # Take first few samples to keep logging lightweight
+            N_HEATMAP = min(8, idx.shape[0])
+    
+            # Rates heatmap: (N_HEATMAP, L) — total rate at each position
+            # log-space for better visual dynamic range
+            total_rates = torch.logsumexp(rates[:N_HEATMAP], dim=-1)  # (N, L)
+            total_rates[idx[:N_HEATMAP] == 0] = float('nan')  # mask padding
+            loss["heatmap/log_total_rates"] = total_rates.detach().cpu()
+    
+            # Per-token-type rate at each position: the rate of the actual
+            # token that appears at position i+1 (the target)
+            target_rates = torch.gather(
+                rates[:N_HEATMAP], 2,
+                targets[:N_HEATMAP].unsqueeze(-1)
+            ).squeeze(-1)  # (N, L)
+            target_rates[~valid[:N_HEATMAP]] = float('nan')
+            loss["heatmap/log_target_rates"] = torch.log(
+                target_rates.clamp(min=1e-12)
+            ).detach().cpu()
+    
+            # Inter-event times heatmap: (N_HEATMAP, L)
+            dt_heatmap = delta_t[:N_HEATMAP].clone()
+            dt_heatmap[~valid[:N_HEATMAP]] = float('nan')
+            loss["heatmap/inter_event_times"] = dt_heatmap.detach().cpu()
+    
+            # Synthetic mask overlay: (N_HEATMAP, L)
+            syn_heatmap = is_syn[:N_HEATMAP].float()
+            syn_heatmap[idx[:N_HEATMAP] == 0] = float('nan')
+            loss["heatmap/synthetic_mask"] = syn_heatmap.detach().cpu()
+
+            # ── Compression diagnostics ──
+            stats = self.raw_model._last_compression_stats
+            total_c = stats["total_clusters"]
+            total_t = stats["total_tokens"]
+            total_syn = stats["total_synthetic_tokens"]
+            
+            loss["diagnostics/compressed_clusters_frac"] = torch.tensor(
+                stats["compressed_clusters"] / total_c if total_c > 0 else 0.0
+            )
+            loss["diagnostics/compressed_tokens_frac"] = torch.tensor(
+                stats["compressed_tokens"] / total_t if total_t > 0 else 0.0
+            )
+            loss["diagnostics/compressed_clusters"] = torch.tensor(
+                float(stats["compressed_clusters"])
+            )
+            loss["diagnostics/compressed_tokens"] = torch.tensor(
+                float(stats["compressed_tokens"])
+            )
+            loss["diagnostics/total_clusters"] = torch.tensor(float(total_c))
+            loss["diagnostics/total_tokens"] = torch.tensor(float(total_t))
+            
+            loss["diagnostics/displaced_tokens"] = torch.tensor(
+                float(stats["displaced_tokens"])
+            )
+            loss["diagnostics/displaced_tokens_frac"] = torch.tensor(
+                stats["displaced_tokens"] / total_syn if total_syn > 0 else 0.0
+            )
+            loss["diagnostics/mean_displacement"] = torch.tensor(
+                stats["mean_displacement"]
+            )
+            loss["diagnostics/max_displacement"] = torch.tensor(
+                stats["max_displacement"]
+            )
+            
+            loss["diagnostics/mean_cluster_size"] = torch.tensor(
+                float(total_t) / float(total_c) if total_c > 0 else 0.0
+            )
+            loss["diagnostics/max_cluster_size"] = torch.tensor(
+                float(stats["max_cluster_size"])
+            )
+            loss["diagnostics/mean_cluster_R"] = torch.tensor(
+                stats["mean_cluster_R"]
+            )
+            loss["diagnostics/max_cluster_R"] = torch.tensor(
+                stats["max_cluster_R"]
+            )
+
+    
         else:
             with self.ctx:
                 _, loss, _ = self.model(*batch_data)
@@ -337,19 +421,8 @@ class BaseTrainer:
     def estimate_loss(self, *args, **kwargs) -> tuple[dict, dict]:
         self.model.eval()
         eval_loss = {}
-        DIAG_KEYS = {k for k in [
-            "diagnostics/rate_mean", "diagnostics/rate_max",
-            "diagnostics/rate_syn_mean", "diagnostics/rate_syn_max",
-            "diagnostics/rate_syn_median",
-            "diagnostics/rate_per_token_syn_mean", "diagnostics/rate_per_token_syn_median",
-            "diagnostics/delta_t_real_mean",
-            "diagnostics/delta_t_syn_mean", "diagnostics/delta_t_syn_min",
-            "diagnostics/delta_t_syn_max",
-            "diagnostics/delta_from_left_mean", "diagnostics/delta_from_left_min",
-            "diagnostics/delta_from_left_median",
-            "diagnostics/delta_t_syn_median",
-            "diagnostics/delta_t_syn_zero_count", "diagnostics/delta_t_syn_zero_frac",
-        ]}
+        SKIP_KEYS = {"heatmap/", "diagnostics/"}
+    
         for split in ["train", "val"]:
             eval_ds = self.train_ds if split == "train" else self.val_ds
             estimate_iter = train_iter(
@@ -361,11 +434,11 @@ class BaseTrainer:
             )
             split_loss = defaultdict(float)
             for _ in range(self.cfg.eval_iters):
-                batch_idx  = next(estimate_iter)
+                batch_idx = next(estimate_iter)
                 batch_data = eval_ds.get_batch(batch_idx)
-                loss       = self.mini_step(batch_data=batch_data)
+                loss = self.mini_step(batch_data=batch_data)
                 for key in loss.keys():
-                    if key not in DIAG_KEYS:
+                    if not any(key.startswith(s) for s in SKIP_KEYS):
                         split_loss[key] += loss[key].item()
             split_loss = dict(split_loss)
             for key in split_loss.keys():
@@ -405,8 +478,10 @@ class BaseTrainer:
                     loss = self.mini_step(batch_data=batch_data)
 
                 # backward pass, with gradient scaling if training in fp16
-                DIAG_KEYS = {k for k in loss.keys() if k.startswith("diagnostics/")}
-                loss_agg = sum([loss[key] for key in loss.keys() if key not in DIAG_KEYS])
+                # In the training loop
+                SKIP_KEYS = {k for k in loss.keys()
+                             if k.startswith("diagnostics/") or k.startswith("heatmap/")}
+                loss_agg = sum([loss[key] for key in loss.keys() if key not in SKIP_KEYS])
                 self.scaler.scale(loss_agg).backward()
 
             # clip the gradient
