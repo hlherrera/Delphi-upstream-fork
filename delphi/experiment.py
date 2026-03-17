@@ -277,6 +277,14 @@ class BaseTrainer:
                 loss["diagnostics/delta_from_left_mean"]   = delta_from_left.mean()
                 loss["diagnostics/delta_from_left_median"] = delta_from_left.median()
                 loss["diagnostics/delta_from_left_min"]    = delta_from_left.min()
+
+                # ← ADD: fractional position within interval
+                t_left_syn  = info["t_left"][is_syn]
+                t_right_syn = info["t_right"][is_syn]
+                interval_len = (t_right_syn - t_left_syn).clamp(min=1e-12)
+                frac_to_right = (t_right_syn - age[is_syn]) / interval_len
+                loss["diagnostics/frac_to_right_mean"] = frac_to_right.mean()
+                loss["diagnostics/frac_to_right_median"] = frac_to_right.median()
     
                 if syn_and_valid.any():
                     delta_t_syn = delta_t[syn_and_valid]
@@ -286,6 +294,39 @@ class BaseTrainer:
                     loss["diagnostics/delta_t_syn_max"]        = delta_t_syn.max()
                     loss["diagnostics/delta_t_syn_zero_count"] = (delta_t_syn == 0).sum().float()
                     loss["diagnostics/delta_t_syn_zero_frac"]  = (delta_t_syn == 0).float().mean()
+
+                    # ── True inter-synthetic gap (syn→syn within same cluster) ──
+                    # is_syn and interval_id are defined on idx which has shape (B, L)
+                    # delta_t[b, i] = time from position i to position i+1, shape (B, L)
+                    # We need: position i is synthetic AND position i+1 is synthetic
+                    #   position i   → is_syn[:, :-1],   interval_id[:, :-1]
+                    #   position i+1 → is_syn[:, 1:],    interval_id[:, 1:]
+                    #   delta_t for this pair → delta_t[:, :-1]
+                    #   valid for this pair   → valid[:, :-1]
+                    is_syn_src = is_syn[:, :-1]          # (B, L-1)
+                    is_syn_tgt = is_syn[:, 1:]           # (B, L-1)
+                    interval_id_src = info["interval_id"][:, :-1]
+                    interval_id_tgt = info["interval_id"][:, 1:]
+                    inter_syn_mask = (
+                        is_syn_src & is_syn_tgt
+                        & (interval_id_src == interval_id_tgt)
+                        & (interval_id_src >= 0)
+                        & valid[:, :-1]                   # <-- also trim valid
+                    )
+                    if inter_syn_mask.any():
+                        dt_inter_syn = delta_t[:, :-1][inter_syn_mask]  # <-- also trim delta_t
+                        loss["diagnostics/dt_inter_syn_mean"]   = dt_inter_syn.mean()
+                        loss["diagnostics/dt_inter_syn_median"] = dt_inter_syn.median()
+                        loss["diagnostics/dt_inter_syn_min"]    = dt_inter_syn.min()
+                        loss["diagnostics/dt_inter_syn_max"]    = dt_inter_syn.max()
+                        loss["diagnostics/dt_inter_syn_count"]  = torch.tensor(dt_inter_syn.numel() * 1.0)
+                    else:
+                        for key in [
+                            "diagnostics/dt_inter_syn_mean", "diagnostics/dt_inter_syn_median",
+                            "diagnostics/dt_inter_syn_min", "diagnostics/dt_inter_syn_max",
+                            "diagnostics/dt_inter_syn_count",
+                        ]:
+                            loss[key] = delta_t.new_tensor(float('nan'))
 
                     zero_mask = delta_t_syn == 0
                     loss["diagnostics/delta_t_syn_zero_count"] = zero_mask.sum().float()
@@ -317,7 +358,10 @@ class BaseTrainer:
                     for key in [
                         "diagnostics/delta_t_syn_mean", "diagnostics/delta_t_syn_median",
                         "diagnostics/delta_t_syn_min", "diagnostics/delta_t_syn_max",
-                        "diagnostics/delta_t_syn_zero_count", "diagnostics/delta_t_syn_zero_frac",
+                        "diagnostics/delta_t_syn_zero_count", "diagnostics/delta_t_syn_zero_frac", 
+                        "diagnostics/dt_inter_syn_mean", "diagnostics/dt_inter_syn_median",
+                        "diagnostics/dt_inter_syn_min", "diagnostics/dt_inter_syn_max",
+                        "diagnostics/dt_inter_syn_count",
                     ]:
                         loss[key] = delta_t.new_tensor(float('nan'))
             else:
@@ -328,7 +372,10 @@ class BaseTrainer:
                     "diagnostics/delta_from_left_min",
                     "diagnostics/delta_t_syn_mean", "diagnostics/delta_t_syn_median",
                     "diagnostics/delta_t_syn_min", "diagnostics/delta_t_syn_max",
-                    "diagnostics/delta_t_syn_zero_count", "diagnostics/delta_t_syn_zero_frac",
+                    "diagnostics/delta_t_syn_zero_count", "diagnostics/delta_t_syn_zero_frac", 
+                    "diagnostics/dt_inter_syn_mean", "diagnostics/dt_inter_syn_median",
+                    "diagnostics/dt_inter_syn_min", "diagnostics/dt_inter_syn_max",
+                    "diagnostics/dt_inter_syn_count",
                 ]:
                     loss[key] = delta_t.new_tensor(float('nan'))
     
@@ -356,13 +403,28 @@ class BaseTrainer:
             # Inter-event times heatmap: (N_HEATMAP, L)
             dt_heatmap = delta_t[:N_HEATMAP].clone()
             dt_heatmap[~valid[:N_HEATMAP]] = float('nan')
-            loss["heatmap/inter_event_times"] = dt_heatmap.detach().cpu()
+            loss["heatmap/log_inter_event_times"] = torch.log(dt_heatmap.clamp(min=1e-12)).detach().cpu()
+            dt_heatmap[~is_syn[:N_HEATMAP]] = float('nan')   
+            loss["heatmap/log_inter_event_times_synonly"] = torch.log(dt_heatmap.clamp(min=1e-12)).detach().cpu()
     
             # Synthetic mask overlay: (N_HEATMAP, L)
             syn_heatmap = is_syn[:N_HEATMAP].float()
             syn_heatmap[idx[:N_HEATMAP] == 0] = float('nan')
             loss["heatmap/synthetic_mask"] = syn_heatmap.detach().cpu()
 
+            # Pre-clamp inter-event times heatmap: same shape as heatmap/inter_event_times
+            age_pre_clamp = self.raw_model._last_compression_stats.get("age_pre_clamp", None)
+            if age_pre_clamp is not None:
+                age_pc = age_pre_clamp[:, :-1].to(age.device)   # ← slice off last col to match age
+                # targets_age is unchanged; only the input ages differ
+                dt_pre_clamp = targets_age - age_pc
+                dt_pre_clamp = dt_pre_clamp[:N_HEATMAP].clone()
+                dt_pre_clamp[~valid[:N_HEATMAP]] = float('nan')
+                # only show synthetic positions, real ones are identical to the existing heatmap
+                loss["heatmap/log_inter_event_times_pre_clamp_all"] = torch.log(dt_pre_clamp.clamp(min=1e-12)).detach().cpu()
+                dt_pre_clamp[~is_syn[:N_HEATMAP]] = float('nan')   
+                loss["heatmap/log_inter_event_times_pre_clamp_synonly"] = torch.log(dt_pre_clamp.clamp(min=1e-12)).detach().cpu()
+            
             # ── Compression diagnostics ──
             stats = self.raw_model._last_compression_stats
             total_c = stats["total_clusters"]

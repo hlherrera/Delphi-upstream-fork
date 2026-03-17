@@ -708,7 +708,7 @@ class Delphi2M(nn.Module):
         age: torch.Tensor,
         mode: str | None = None,
         generator: torch.Generator | None = None,
-        t_min_inter: float = 1,
+        t_min_inter: float = 0.01,
     ) -> torch.Tensor:
         if mode is None:
             mode = "deterministic"
@@ -746,6 +746,7 @@ class Delphi2M(nn.Module):
 
         B, L = idx.shape
         age_new = age.clone()
+        age_pre_clamp = age.clone()
         # Accumulate stats across batch
         total_compressed_clusters = 0
         total_clusters = 0
@@ -793,6 +794,7 @@ class Delphi2M(nn.Module):
                 delta = torch.where(small, (a + b_bound) * 0.5, delta)
             
             a_t = torch.tensor(EPS, device=delta.device, dtype=delta.dtype)
+            delta_pre_clamp = delta.clone() #for logging pre clamp delta
             delta = delta.clamp(min=a_t, max=b_bound)
             """
             This is the conditional mean of the truncated exponential. Mathematically it's always in `[a, b]` — but:
@@ -924,6 +926,7 @@ class Delphi2M(nn.Module):
             new_times = tl_syn + new_delta
             syn_positions = torch.where(is_syn_b)[0]
             age_new[b, syn_positions] = new_times.to(age.dtype)
+            age_pre_clamp[b, syn_positions] = (tl_syn + delta_pre_clamp).to(age.dtype)  # ← for logging the pre_clamp inter token times
             
         # ── Aggregate stats ──
         if all_displacements:
@@ -958,6 +961,7 @@ class Delphi2M(nn.Module):
             "mean_cluster_R": mean_cluster_R,
             "max_cluster_size": max_cluster_size,
             "max_cluster_R": max_cluster_R,
+            "age_pre_clamp": age_pre_clamp,
         }
         return age_new
 

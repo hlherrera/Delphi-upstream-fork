@@ -1,6 +1,10 @@
 # +
 import math
+
 import os
+os.environ["DELPHI_DATA_DIR"] = "/dkfz/cluster/gpu/data/OE0606/delphi"
+os.environ["DELPHI_CKPT_DIR"] = "/home/m240r/delphi_ckpts"
+
 import pprint
 from pathlib import Path
 
@@ -20,7 +24,7 @@ from delphi.model.transformer import Delphi2M, Delphi2MConfig, generate
 # -
 
 
-args = GenerateConfig.auto(ckpt="cluster/freectx/ckpt.pt")
+args = GenerateConfig.auto(ckpt="delphi-2m-sampling/diagnostic_fixes_in dissolve_clusters_dismin= 0.01, thresmin=0.01_run_2/ckpt_best.pt")
 print("args:")
 pprint.pp(args)
 
@@ -143,6 +147,7 @@ plt.ylabel("real")
 plt.title(f"probability of disease between age {start_age} and {end_age}")
 plt.xlim(1e-5, 1)
 plt.ylim(1e-5, 1)
+plt.savefig(Path(DELPHI_CKPT_DIR) / "plots" / f"probability of disease between age {start_age} and {end_age}.png")
 # -
 
 plt.figure(figsize=(15, 5))
@@ -153,3 +158,5 @@ plt.xticks(bins, (bins / 365.25).astype(int))
 plt.xlabel("age of final token")
 plt.ylabel("# participants")
 plt.legend()
+plt.savefig(Path(DELPHI_CKPT_DIR) / "plots" / "age of token predicted vs ground truth.png")
+# -

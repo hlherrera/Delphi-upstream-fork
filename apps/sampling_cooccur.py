@@ -15,8 +15,9 @@
 
 # %%
 import os
-
-os.chdir("/hps/nobackup/birney/users/sfan/Delphi")
+os.environ["DELPHI_DATA_DIR"] = "/dkfz/cluster/gpu/data/OE0606/delphi"
+os.environ["DELPHI_CKPT_DIR"] = "/home/m240r/delphi_ckpts"
+os.chdir("/home/m240r/delphi_ckpts")
 
 import math
 import pprint
@@ -35,7 +36,7 @@ from delphi.experiment import GenerateConfig, eval_iter, load_ckpt
 from delphi.model.transformer import generate
 
 # %%
-args = GenerateConfig.auto(ckpt="cluster/dx_token/ckpt.pt")
+args = GenerateConfig.auto(ckpt="delphi-2m-sampling/diagnostic_fixes_in dissolve_clusters_dismin= 0.01, thresmin=0.01_run_2/ckpt_best.pt")
 print("args:")
 pprint.pp(args)
 
@@ -161,6 +162,8 @@ axs[1].set_xlabel("token index")
 axs[1].set_ylabel("token index")
 axs[1].set_title("model")
 
+plt.savefig(Path(DELPHI_CKPT_DIR) / "plots" / "heatmap.png")
+
 # %%
 (gt_heatmap == heatmap).all()
 
@@ -211,6 +214,8 @@ axs[1].hist(
 axs[1].set_xticks(bins, bins)
 axs[1].legend()
 axs[1].set_xlabel("size of disease clusters")
+
+plt.savefig(Path(DELPHI_CKPT_DIR) / "plots" / "histograms.png")
 
 # %%
 
