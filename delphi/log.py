@@ -5,6 +5,7 @@ from pprint import pprint
 
 import torch
 import wandb
+import numpy
 
 from delphi import distributed
 
@@ -72,6 +73,7 @@ class TrainLogger:
                 wandb.define_metric("val/*", step_metric="step")
                 wandb.define_metric("train/*", step_metric="step")
                 wandb.define_metric("grad_norm/*", step_metric="step")
+                wandb.define_metric("train/diagnostics/*", step_metric="step")  # ← new
 
                 wandb.summary["model_params"] = n_params
 
@@ -105,13 +107,15 @@ class TrainLogger:
 
     def eval_step(self, step: int, loss: dict[str, float]):
         if self.backend.is_master_process():
+            DIAG_KEYS = {k for k in loss.keys() if k.startswith("diagnostics/")}
+            log_dict = {"step": step} 
             lossf = 0.0
-            log_dict = {"step": step}
             for loss_key, loss_pt in loss.items():
                 metric = f"val/{loss_key}"
-                log_dict[metric] = loss_pt  # type: ignore
-                lossf += loss_pt
-            log_dict["val/loss"] = lossf  # type: ignore
+                log_dict[metric] = loss_pt
+                if loss_key not in DIAG_KEYS:
+                    lossf += loss_pt
+            log_dict["val/loss"] = lossf
             if self.wandb:
                 wandb.log(log_dict)
 
@@ -147,14 +151,53 @@ class TrainLogger:
                 lossf = 0.0
                 for loss_key, loss_pt in loss.items():
                     metric = f"train/{loss_key}"
-                    log_dict[metric] = loss_pt.item()
-                    lossf += loss_pt.item()
+    
+                    if loss_key.startswith("heatmap/"):
+                        # Tensor → wandb heatmap image
+                        if self.wandb:
+                            import wandb as wb
+                            data = loss_pt
+                            if isinstance(data, torch.Tensor):
+                                data = data.numpy()
+                            log_dict[metric] = wb.Image(
+                                self._tensor_to_heatmap(
+                                    data,
+                                    title=loss_key,
+                                )
+                            )
+                    elif loss_key.startswith("diagnostics/"):
+                        log_dict[metric] = loss_pt.item()
+                    else:
+                        log_dict[metric] = loss_pt.item()
+                        lossf += loss_pt.item()
+    
                 log_dict["train/loss"] = lossf
-
                 print(f"iter {step}: loss {lossf:.4f}")
                 if self.wandb:
                     wandb.log(log_dict)
                     self.log_grad()
+    
+    @staticmethod
+    def _tensor_to_heatmap(data: numpy.ndarray, title: str = ""):
+        """Convert 2D array to a matplotlib heatmap figure."""
+        import matplotlib
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+    
+        fig, ax = plt.subplots(figsize=(12, max(3, data.shape[0] * 0.5)))
+        im = ax.imshow(
+            data,
+            aspect="auto",
+            interpolation="nearest",
+            cmap="viridis",
+        )
+        ax.set_xlabel("Sequence position")
+        ax.set_ylabel("Sample")
+        ax.set_title(title)
+        fig.colorbar(im, ax=ax, shrink=0.8)
+        fig.tight_layout()
+        plt.close(fig)
+        return fig
 
     def ckpt_step(
         self,

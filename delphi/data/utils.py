@@ -166,62 +166,81 @@ def dissolve_clusters(
 
     return x_final.astype(np.uint32), t_final.astype(np.float32)
 
-
 def pack_clusters(tokens, timesteps, whitelist, dx_token=1):
     batch_size = tokens.shape[0]
-
-    is_whitelist = np.isin(tokens, whitelist)
     is_dx_token = tokens == dx_token
-
-    # A dx_token inserted by dissolve_clusters is one that is NOT preceded by
-    # a whitelist token (since dissolve inserts dx tokens at diagnosis times,
-    # and real dx_token==1 that act as BOS are preceded by nothing / whitelist).
-    # When dx_token==1, we distinguish inserted dx tokens from BOS-like ones:
-    # an inserted dx token is not immediately after a whitelist token.
     if dx_token == 1:
         prev_token = np.concatenate(
             (np.full((batch_size, 1), fill_value=0), tokens[:, :-1]), axis=1
         )
-        # Inserted dx tokens: dx_token not preceded by a whitelist token
-        is_inserted_dx = np.logical_and(is_dx_token, ~np.isin(prev_token, whitelist))
-    else:
-        is_inserted_dx = is_dx_token
-
-    # Tokens to pack back into clusters: non-whitelist, non-dx tokens
-    to_pack = ~is_whitelist & ~is_inserted_dx
-
-    # ── Restore timestamps: assign each dissolved token the timestamp of its
-    #    following dx token (the cluster's original time). This is the inverse
-    #    of the perturbation in dissolve_clusters. ──
-    # backward_fill replaces to_pack positions with the next non-to_pack value,
-    # which will be the dx token's timestamp (since dissolved tokens were sorted
-    # just before their dx token).
+        is_dx_token = np.logical_and(is_dx_token, ~np.isin(prev_token, whitelist))
+    to_pack = ~np.isin(tokens, whitelist)
     timesteps = backward_fill(timesteps, to_pack, axis=1)
 
-    # ── Remove inserted dx tokens by zeroing them out and sorting to front ──
-    tokens[is_inserted_dx] = 0
-    timesteps[is_inserted_dx] = -1e4
+    tokens[is_dx_token] = 0
+    timesteps[is_dx_token] = -1e4
 
-    # ── Sort by timestamp to restore original order ──
-    # Within the same timestamp, we want whitelist tokens to come after
-    # non-whitelist (diagnosis) tokens, matching the original cluster layout.
-    # Use a secondary key: whitelist tokens get priority 1, others get 0.
-    DEATH_TOKEN = 1269
-    is_death = tokens == DEATH_TOKEN
-
-    # priority: 0 = non-whitelist (dx codes), 1 = whitelist, 2 = death token
-    priority = np.where(
-        is_death, 2,
-        np.where(is_whitelist & ~is_inserted_dx, 1, 0)
-    )
-
-    # Lexsort each row: primary = timestep, secondary = priority
-    for i in range(batch_size):
-        sort_idx = np.lexsort((priority[i], timesteps[i]))
-        timesteps[i] = timesteps[i][sort_idx]
-        tokens[i] = tokens[i][sort_idx]
+    sort_by_age = np.argsort(timesteps, axis=1)
+    timesteps = np.take_along_axis(timesteps, sort_by_age, axis=1)
+    tokens = np.take_along_axis(tokens, sort_by_age, axis=1)
 
     return tokens, timesteps
+
+# def pack_clusters(tokens, timesteps, whitelist, dx_token=1):
+#     batch_size = tokens.shape[0]
+
+#     is_whitelist = np.isin(tokens, whitelist)
+#     is_dx_token = tokens == dx_token
+
+#     # A dx_token inserted by dissolve_clusters is one that is NOT preceded by
+#     # a whitelist token (since dissolve inserts dx tokens at diagnosis times,
+#     # and real dx_token==1 that act as BOS are preceded by nothing / whitelist).
+#     # When dx_token==1, we distinguish inserted dx tokens from BOS-like ones:
+#     # an inserted dx token is not immediately after a whitelist token.
+#     if dx_token == 1:
+#         prev_token = np.concatenate(
+#             (np.full((batch_size, 1), fill_value=0), tokens[:, :-1]), axis=1
+#         )
+#         # Inserted dx tokens: dx_token not preceded by a whitelist token
+#         is_inserted_dx = np.logical_and(is_dx_token, ~np.isin(prev_token, whitelist))
+#     else:
+#         is_inserted_dx = is_dx_token
+
+#     # Tokens to pack back into clusters: non-whitelist, non-dx tokens
+#     to_pack = ~is_whitelist & ~is_inserted_dx
+
+#     # ── Restore timestamps: assign each dissolved token the timestamp of its
+#     #    following dx token (the cluster's original time). This is the inverse
+#     #    of the perturbation in dissolve_clusters. ──
+#     # backward_fill replaces to_pack positions with the next non-to_pack value,
+#     # which will be the dx token's timestamp (since dissolved tokens were sorted
+#     # just before their dx token).
+#     timesteps = backward_fill(timesteps, to_pack, axis=1)
+
+#     # ── Remove inserted dx tokens by zeroing them out and sorting to front ──
+#     tokens[is_inserted_dx] = 0
+#     timesteps[is_inserted_dx] = -1e4
+
+#     # ── Sort by timestamp to restore original order ──
+#     # Within the same timestamp, we want whitelist tokens to come after
+#     # non-whitelist (diagnosis) tokens, matching the original cluster layout.
+#     # Use a secondary key: whitelist tokens get priority 1, others get 0.
+#     DEATH_TOKEN = 1269
+#     is_death = tokens == DEATH_TOKEN
+
+#     # priority: 0 = non-whitelist (dx codes), 1 = whitelist, 2 = death token
+#     priority = np.where(
+#         is_death, 2,
+#         np.where(is_whitelist & ~is_inserted_dx, 1, 0)
+#     )
+
+#     # Lexsort each row: primary = timestep, secondary = priority
+#     for i in range(batch_size):
+#         sort_idx = np.lexsort((priority[i], timesteps[i]))
+#         timesteps[i] = timesteps[i][sort_idx]
+#         tokens[i] = tokens[i][sort_idx]
+
+#     return tokens, timesteps
 
 
 def backward_fill(t, mask, axis=-1):
