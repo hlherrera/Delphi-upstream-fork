@@ -165,9 +165,7 @@ class Delphi2MConfig:
     weight_tying: bool = True
     ignore_tokens: None | list = field(
         default_factory=lambda: [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
-    )  # 0 always ignored
-    #NO_EVENT_TOKEN = 1
-    #SEX = ["female", "male"]
+    )
     whitelist: None | list = None
     no_event_rate: None | float = None
     mask_no_event_attention: bool = False
@@ -182,11 +180,6 @@ class Delphi2MConfig:
 
     # Interval attention settings
     dx_token: None | int = None
-    """
-    Token id of the dx_token sentinel inserted by dissolve_clusters.
-    Must be set before using interval_attention (e.g. from UKBDataset.dx_token).
-    None disables the feature gracefully.
-    """
 
     def __post_init__(self):
         if "cluster" in self.loss:

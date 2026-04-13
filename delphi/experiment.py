@@ -177,14 +177,6 @@ class BaseTrainer:
         else:
             self.iter_num = 0
         self.model = self.backend.transform_model(self.model)
-
-        # Unwrap DDP/compile to access config and custom methods like prepare_batch.
-        # Raw model shares the same weights as self.model — no copy is made.
-        self.raw_model = self.model
-        if hasattr(self.raw_model, "module"):       # DDP wrapper
-            self.raw_model = self.raw_model.module
-        if hasattr(self.raw_model, "_orig_mod"):    # torch.compile wrapper
-            self.raw_model = self.raw_model._orig_mod
     
         if dist.is_initialized():
             self.world_size = dist.get_world_size()
